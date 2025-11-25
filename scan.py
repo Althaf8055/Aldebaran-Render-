@@ -223,9 +223,16 @@ async def process_all():
                 time.sleep(RATE_SLEEP)
 
             except Exception as e:
-                    print(f"Error processing msg {key}: {e}")
-                    unprocessed.add(key)
-                    save_unprocessed(unprocessed)
+                print(f"Error processing msg {key}: {e}")
+                unprocessed.add(key)
+                save_unprocessed(unprocessed)
+            
+                # NEW — Upload unprocessed.json to GitHub
+                from github_manager import push_unprocessed_json
+                push_unprocessed_json([list(x) for x in unprocessed])
+            
+                continue
+
 
 
     print("Done. Closing client.")
