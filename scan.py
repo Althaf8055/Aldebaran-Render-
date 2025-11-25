@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Corrected version:
+Corrected version with unprocessed.json tracking:
 ✔ Detect DOI messages
 ✔ Only process if they have EXACTLY ONE DOI
-✔ Find PDF replies TO the DOI message (correct direction)
+✔ Find PDF replies TO the DOI message
 ✔ Forward that PDF
+✔ Record errors in unprocessed.json (so they are never retried)
 """
 
 import os
@@ -32,10 +33,13 @@ RATE_SLEEP = float(os.environ.get("RATE_SLEEP", "0"))
 if not API_ID or not API_HASH or not SOURCE_GROUP_IDS or not TARGET_GROUP_ID:
     raise SystemExit("Missing required environment variables.")
 
+
 # -------------------------
-# Processed tracking
+# JSON tracking files
 # -------------------------
 PROCESSED_FILE = "processed.json"
+UNPROCESSED_FILE = "unprocessed.json"
+
 
 def load_processed():
     if not os.path.exists(PROCESSED_FILE):
@@ -46,18 +50,37 @@ def load_processed():
     except:
         return set()
 
+
 def save_processed(processed):
     data = [list(x) for x in processed]
 
-    # Save locally
     with open(PROCESSED_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
 
-    # Push to GitHub
     try:
         push_processed_json(data)
     except Exception as e:
         print("GitHub sync error:", e)
+
+
+# -------------------------
+# New: unprocessed error tracking
+# -------------------------
+def load_unprocessed():
+    if not os.path.exists(UNPROCESSED_FILE):
+        return set()
+    try:
+        with open(UNPROCESSED_FILE, "r", encoding="utf-8") as f:
+            return set(tuple(x) for x in json.load(f))
+    except:
+        return set()
+
+
+def save_unprocessed(unprocessed):
+    data = [list(x) for x in unprocessed]
+
+    with open(UNPROCESSED_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
 
 
 # -------------------------
@@ -67,7 +90,7 @@ DOI_REGEX = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b", re.IGNORECASE)
 
 
 # -------------------------
-# Crossref
+# Crossref fetch
 # -------------------------
 def fetch_crossref_caption(doi: str, max_authors=12) -> str:
     url = "https://api.crossref.org/works/" + requests.utils.requote_uri(doi)
@@ -78,10 +101,8 @@ def fetch_crossref_caption(doi: str, max_authors=12) -> str:
     except Exception:
         return f"🔗 DOI: [{doi}](https://doi.org/{doi})"
 
-    # ----- Title -----
     title = data.get("title", [""])[0]
 
-    # ----- Authors -----
     authors = []
     for a in data.get("author", [])[:max_authors]:
         given = a.get("given", "")
@@ -93,10 +114,8 @@ def fetch_crossref_caption(doi: str, max_authors=12) -> str:
             authors.append(name)
     authors_str = ", ".join(authors)
 
-    # ----- Journal -----
     journal = data.get("container-title", [""])[0]
 
-    # ----- Published Date (YYYY-MM-DD or YYYY-MM) -----
     pub_date = ""
     try:
         dp = data["published-print"]["date-parts"][0]
@@ -114,7 +133,6 @@ def fetch_crossref_caption(doi: str, max_authors=12) -> str:
         elif len(dp) == 1:
             pub_date = str(dp[0])
 
-    # ----- Build caption EXACTLY in your format -----
     caption = f"**{title}**\n"
 
     if authors_str:
@@ -128,12 +146,10 @@ def fetch_crossref_caption(doi: str, max_authors=12) -> str:
 
     caption += f"🔗 **DOI**: [{doi}](https://doi.org/{doi})"
 
-    # Trim if too long
     if len(caption) > 900:
         caption = caption[:897] + "..."
 
     return caption
-
 
 
 # -------------------------
@@ -154,7 +170,10 @@ async def process_all():
     print(f"Logged in as: {me.username or me.first_name} (id={me.id})")
 
     processed = load_processed()
+    unprocessed = load_unprocessed()
+
     print(f"Loaded {len(processed)} processed entries")
+    print(f"Loaded {len(unprocessed)} unprocessed error entries")
 
     for src in SOURCE_GROUP_IDS:
         print(f"\n=== Scanning source: {src} ===")
@@ -164,36 +183,27 @@ async def process_all():
                 if not msg or not msg.message:
                     continue
 
+                key = (str(src), msg.id)
+
+                # Skip if already processed or failed before
+                if key in processed or key in unprocessed:
+                    continue
+
                 matches = DOI_REGEX.findall(msg.message)
                 if len(matches) != 1:
                     continue
 
                 doi = matches[0]
-                key = (str(src), msg.id)
-
-                if key in processed:
-                    continue
-
-                # -------------------------
-                # NEW LOGIC:
-                # Find replies TO this DOI message
-                # -------------------------
 
                 pdf_reply = None
-
-                async for reply in client.iter_messages(
-                    src,
-                    reply_to=msg.id
-                ):
+                async for reply in client.iter_messages(src, reply_to=msg.id):
                     if reply and reply.document:
                         if "pdf" in (reply.document.mime_type or "").lower():
                             pdf_reply = reply
                             break
 
                 if not pdf_reply:
-                    continue  # No PDF reply → skip
-
-                print(f"DOI {doi} → Found PDF reply (msg {pdf_reply.id})")
+                    continue
 
                 caption = fetch_crossref_caption(doi)
 
@@ -205,14 +215,15 @@ async def process_all():
                     parse_mode="markdown"
                 )
 
-                print(f"Forwarded PDF for DOI {doi}")
-
                 processed.add(key)
                 save_processed(processed)
+
                 time.sleep(RATE_SLEEP)
 
             except Exception as e:
                 print(f"Error processing msg {msg.id}: {e}")
+                unprocessed.add(key)
+                save_unprocessed(unprocessed)
                 continue
 
     print("Done. Closing client.")
