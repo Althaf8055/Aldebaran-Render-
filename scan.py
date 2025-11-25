@@ -195,8 +195,8 @@ async def process_all():
             key = (str(src), msg.id)
 
             if key in processed:
-                # already scanned this part; stop scanning older
-                break
+                continue
+
 
             # Find reply containing PDF
             pdf_reply = None
