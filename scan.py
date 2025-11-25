@@ -107,8 +107,6 @@ def save_processed(processed):
 # -------------------------
 DOI_REGEX = re.compile(r"\b10\.\d{4,9}/[^\s\"<>]+", re.IGNORECASE)
 
-)
-
 
 # -------------------------
 # CrossRef Metadata
