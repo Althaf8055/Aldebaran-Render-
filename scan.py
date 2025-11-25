@@ -179,15 +179,17 @@ async def process_all():
         print(f"\n=== Scanning source: {src} ===")
 
         async for msg in client.iter_messages(src, limit=None):
+        
+            # create key BEFORE the try
+            key = (str(src), msg.id)
+        
             try:
                 if not msg or not msg.message:
                     continue
-
-                key = (str(src), msg.id)
-
-                # Skip if already processed or failed before
+        
                 if key in processed or key in unprocessed:
                     continue
+
 
                 matches = DOI_REGEX.findall(msg.message)
                 if len(matches) != 1:
@@ -221,10 +223,10 @@ async def process_all():
                 time.sleep(RATE_SLEEP)
 
             except Exception as e:
-                print(f"Error processing msg {msg.id}: {e}")
-                unprocessed.add(key)
-                save_unprocessed(unprocessed)
-                continue
+                    print(f"Error processing msg {key}: {e}")
+                    unprocessed.add(key)
+                    save_unprocessed(unprocessed)
+
 
     print("Done. Closing client.")
     await client.disconnect()
