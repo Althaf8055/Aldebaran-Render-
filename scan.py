@@ -117,53 +117,79 @@ DOI_REGEX = re.compile(
 def fetch_crossref_caption(doi: str) -> str:
     """
     Safely fetch metadata from Crossref and build a caption.
-    Never crashes due to missing fields.
+    Includes full published-date parsing (YYYY, YYYY-MM, YYYY-MM-DD)
+    and never crashes due to missing fields.
     """
     url = f"https://api.crossref.org/works/{doi}"
 
     try:
-        r = requests.get(url, timeout=10)
+        r = requests.get(url, headers={"User-Agent": "telethon-bot"}, timeout=15)
         r.raise_for_status()
         item = r.json().get("message", {})
-    except Exception as e:
+    except Exception:
         return f"🔗 DOI: [{doi}](https://doi.org/{doi})"
-        
-    # --- Safe extractors ---
+
+    # --- Safe helpers ---
     def safe_list_first(value, default=""):
         if isinstance(value, list) and len(value) > 0:
             return value[0]
         return default
 
+    # ----- Title -----
     title = safe_list_first(item.get("title"), "Unknown Title")
+
+    # ----- Journal -----
     journal = safe_list_first(item.get("container-title"), "Unknown Journal")
 
-    authors_list = item.get("author", [])
+    # ----- Authors -----
     authors = []
-    for a in authors_list:
-        name = a.get("given", "") + " " + a.get("family", "")
-        name = name.strip()
+    for a in item.get("author", []):
+        given = a.get("given", "")
+        family = a.get("family", "")
+        name = f"{given} {family}".strip()
+        if not name:
+            name = a.get("name")
         if name:
             authors.append(name)
-
     authors_str = ", ".join(authors) if authors else "Unknown Authors"
 
-    year = ""
-    for date_key in ["published-print", "published-online", "published"]:
-        if date_key in item:
-            year = safe_list_first(item[date_key].get("date-parts"), ["", "", ""])[0]
-            break
-    if not year:
-        year = "Unknown Year"
+    # ----- Published Date (YYYY / YYYY-MM / YYYY-MM-DD) -----
+    pub_date = ""
+    date_parts = []
 
-    # Final caption
-    caption = (
-        f"**{title}**\n"
-        f"📝 **Authors**: {authors_str}\n"
-        f"📚 **Journal**: {journal}\n"
-        f"🔗 **DOI**: [{doi}](https://doi.org/{doi})"
-    )
+    # Try multiple date fields with fallback
+    for key in ["published-print", "published-online", "published"]:
+        if key in item:
+            date_parts = safe_list_first(item[key].get("date-parts"), [])
+            break
+
+    if isinstance(date_parts, list) and len(date_parts) > 0:
+        # YYYY
+        if len(date_parts) == 1:
+            pub_date = str(date_parts[0])
+        # YYYY-MM
+        elif len(date_parts) == 2:
+            pub_date = f"{date_parts[0]}-{date_parts[1]}"
+        # YYYY-MM-DD
+        elif len(date_parts) == 3:
+            pub_date = f"{date_parts[0]}-{date_parts[1]}-{date_parts[2]}"
+
+    # ----- Final caption -----
+    caption = f"**{title}**\n"
+    caption += f"📝 **Authors**: {authors_str}\n"
+
+    if pub_date:
+        caption += f"📅 **Published**: {pub_date}\n"
+
+    caption += f"📚 **Journal**: {journal}\n"
+    caption += f"🔗 **DOI**: [{doi}](https://doi.org/{doi})"
+
+    # Final safety: trim if extremely long
+    if len(caption) > 900:
+        caption = caption[:897] + "..."
 
     return caption
+
 
 
 # -------------------------
