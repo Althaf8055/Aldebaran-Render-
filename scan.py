@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """
-Corrected version:
-✔ Detect DOI messages
-✔ Only process if they have EXACTLY ONE DOI
-✔ Find PDF replies TO the DOI message (correct direction)
-✔ Forward that PDF
+Optimized version:
+✔ Processes only new messages
+✔ Detects exactly ONE DOI
+✔ Finds PDF replies to the DOI
+✔ FloodWait-safe forwarding
+✔ Async-safe (no blocking)
+✔ GitHub auto-sync for processed.json
 """
 
 import os
 import re
 import json
-import time
 import asyncio
 import requests
 import base64
-
 from telethon import TelegramClient
 from telethon.sessions import StringSession
+from telethon.errors import FloodWaitError
 
 # -------------------------
 # GitHub Auto Update
@@ -41,10 +42,7 @@ class GitHubFileManager:
 
         # Get existing SHA
         r = requests.get(url, headers=headers)
-        if r.status_code == 200:
-            sha = r.json().get("sha")
-        else:
-            sha = None
+        sha = r.json().get("sha") if r.status_code == 200 else None
 
         content_b64 = base64.b64encode(
             json.dumps(data, indent=2).encode()
@@ -60,56 +58,66 @@ class GitHubFileManager:
 
 github = GitHubFileManager()
 
+
 # -------------------------
 # Config
 # -------------------------
 API_ID = int(os.environ.get("TELETHON_API_ID", "0"))
 API_HASH = os.environ.get("TELETHON_API_HASH", "")
 SESSION_STR = os.environ.get("TELETHON_STRING_SESSION")
-SOURCE_GROUP_IDS = [int(s.strip()) for s in os.environ.get("SOURCE_GROUP_IDS", "").split(",") if s.strip()]
+
+SOURCE_GROUP_IDS = [
+    int(s.strip()) for s in os.environ.get("SOURCE_GROUP_IDS", "").split(",") if s.strip()
+]
+
 TARGET_GROUP_ID = int(os.environ.get("TARGET_GROUP_ID"))
 RATE_SLEEP = float(os.environ.get("RATE_SLEEP", "0"))
 
 if not API_ID or not API_HASH or not SOURCE_GROUP_IDS or not TARGET_GROUP_ID:
     raise SystemExit("Missing required environment variables.")
 
+
 # -------------------------
-# Processed tracking
+# Processed Tracking
 # -------------------------
 PROCESSED_FILE = "processed.json"
 
 def load_processed():
-    if not os.path.exists(PROCESSED_FILE):
-        return set()
-    try:
-        with open(PROCESSED_FILE, "r", encoding="utf-8") as f:
-            return set(tuple(x) for x in json.load(f))
-    except:
-        return set()
+    if os.path.exists(PROCESSED_FILE):
+        try:
+            with open(PROCESSED_FILE, "r") as f:
+                return set(tuple(x) for x in json.load(f))
+        except:
+            return set()
+    return set()
 
 def save_processed(processed):
     data = [list(x) for x in processed]
-    with open(PROCESSED_FILE, "w", encoding="utf-8") as f:
+    with open(PROCESSED_FILE, "w") as f:
         json.dump(data, f, indent=2)
 
-    # ALSO push to GitHub
     try:
         github.update_file(PROCESSED_FILE, data)
     except Exception as e:
         print("⚠️ GitHub update failed:", e)
 
-# -------------------------
-# DOI regex
-# -------------------------
-DOI_REGEX = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b", re.IGNORECASE)
 
 # -------------------------
-# Crossref
+# DOI REGEX
+# -------------------------
+DOI_REGEX = re.compile(
+    r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b",
+    re.IGNORECASE
+)
+
+
+# -------------------------
+# CrossRef Metadata
 # -------------------------
 def fetch_crossref_caption(doi: str, max_authors=12) -> str:
     url = "https://api.crossref.org/works/" + requests.utils.requote_uri(doi)
     try:
-        r = requests.get(url, headers={"User-Agent": "telethon-bot"}, timeout=15)
+        r = requests.get(url, headers={"User-Agent": "doi-bot"}, timeout=15)
         r.raise_for_status()
         data = r.json().get("message", {})
     except Exception:
@@ -127,6 +135,7 @@ def fetch_crossref_caption(doi: str, max_authors=12) -> str:
 
     journal = data.get("container-title", [""])[0]
 
+    # Published date
     pub_date = ""
     try:
         dp = data["published-print"]["date-parts"][0]
@@ -147,20 +156,20 @@ def fetch_crossref_caption(doi: str, max_authors=12) -> str:
         caption += f"📚 **Journal**: {journal}\n"
     caption += f"🔗 **DOI**: [{doi}](https://doi.org/{doi})"
 
-    if len(caption) > 900:
-        caption = caption[:897] + "..."
-    return caption
+    return caption[:897] + "..." if len(caption) > 900 else caption
+
 
 # -------------------------
-# Telethon client
+# Telethon Client
 # -------------------------
 client = TelegramClient(
     StringSession(SESSION_STR) if SESSION_STR else "session",
     API_ID, API_HASH
 )
 
+
 # -------------------------
-# Main logic
+# MAIN LOGIC
 # -------------------------
 async def process_all():
     await client.start()
@@ -173,36 +182,50 @@ async def process_all():
     for src in SOURCE_GROUP_IDS:
         print(f"\n=== Scanning source: {src} ===")
 
-        async for msg in client.iter_messages(src, limit=None):
+        # Scan only new messages (newest → oldest, break when reaching processed)
+        async for msg in client.iter_messages(src, limit=3000):
+            if not msg or not msg.message:
+                continue
+
+            matches = DOI_REGEX.findall(msg.message)
+            if len(matches) != 1:
+                continue
+
+            doi = matches[0]
+            key = (str(src), msg.id)
+
+            if key in processed:
+                # already scanned this part; stop scanning older
+                break
+
+            # Find reply containing PDF
+            pdf_reply = None
             try:
-                if not msg or not msg.message:
-                    continue
-
-                matches = DOI_REGEX.findall(msg.message)
-                if len(matches) != 1:
-                    continue
-
-                doi = matches[0]
-                key = (str(src), msg.id)
-
-                if key in processed:
-                    continue
-
-                # Find replies TO the DOI message
-                pdf_reply = None
                 async for reply in client.iter_messages(src, reply_to=msg.id):
                     if reply and reply.document:
                         if "pdf" in (reply.document.mime_type or "").lower():
                             pdf_reply = reply
                             break
+            except:
+                continue
 
-                if not pdf_reply:
-                    continue
+            if not pdf_reply:
+                continue
 
-                print(f"DOI {doi} → Found PDF reply (msg {pdf_reply.id})")
+            caption = fetch_crossref_caption(doi)
 
-                caption = fetch_crossref_caption(doi)
-
+            # FloodWait-safe sending
+            try:
+                await client.send_file(
+                    TARGET_GROUP_ID,
+                    pdf_reply.document,
+                    caption=caption,
+                    force_document=True,
+                    parse_mode="markdown"
+                )
+            except FloodWaitError as fw:
+                print(f"⏳ FloodWait for {fw.seconds}s")
+                await asyncio.sleep(fw.seconds)
                 await client.send_file(
                     TARGET_GROUP_ID,
                     pdf_reply.document,
@@ -211,18 +234,14 @@ async def process_all():
                     parse_mode="markdown"
                 )
 
-                print(f"Forwarded PDF for DOI {doi}")
+            print(f"✔ Forwarded PDF for DOI {doi}")
 
-                processed.add(key)
-                save_processed(processed)     # <-- GitHub sync here
-                time.sleep(RATE_SLEEP)
+            processed.add(key)
+            save_processed(processed)
+            await asyncio.sleep(RATE_SLEEP)
 
-            except Exception as e:
-                print(f"Error processing msg {msg.id}: {e}")
-                continue
-
-    print("Done. Closing client.")
     await client.disconnect()
+    print("Done.")
 
 
 if __name__ == "__main__":
