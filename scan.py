@@ -126,8 +126,8 @@ def fetch_crossref_caption(doi: str) -> str:
         r.raise_for_status()
         item = r.json().get("message", {})
     except Exception as e:
-        return f"DOI: {doi}"
-
+        return f"🔗 DOI: [{doi}](https://doi.org/{doi})"
+        
     # --- Safe extractors ---
     def safe_list_first(value, default=""):
         if isinstance(value, list) and len(value) > 0:
@@ -157,10 +157,10 @@ def fetch_crossref_caption(doi: str) -> str:
 
     # Final caption
     caption = (
-        f"📄 *{title}*\n"
-        f"📝 {authors_str}\n"
-        f"📚 {journal} ({year})\n"
-        f"🔗 DOI: `{doi}`"
+        f"**{title}**\n"
+        f"📝 **Authors**: {authors_str}\n"
+        f"📚 **Journal**: {journal}\n"
+        f"🔗 **DOI**: [{doi}](https://doi.org/{doi})"
     )
 
     return caption
