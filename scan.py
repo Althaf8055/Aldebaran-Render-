@@ -105,9 +105,8 @@ def save_processed(processed):
 # -------------------------
 # DOI REGEX
 # -------------------------
-DOI_REGEX = re.compile(
-    r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b",
-    re.IGNORECASE
+DOI_REGEX = re.compile(r"\b10\.\d{4,9}/[^\s\"<>]+", re.IGNORECASE)
+
 )
 
 
