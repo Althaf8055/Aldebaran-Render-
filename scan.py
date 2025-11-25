@@ -13,9 +13,52 @@ import json
 import time
 import asyncio
 import requests
+import base64
 
 from telethon import TelegramClient
 from telethon.sessions import StringSession
+
+# -------------------------
+# GitHub Auto Update
+# -------------------------
+class GitHubFileManager:
+    def __init__(self):
+        self.token = os.environ.get("GITHUB_TOKEN")
+        self.repo = os.environ.get("GITHUB_REPO")
+        if not self.token or not self.repo:
+            self.enabled = False
+            print("⚠️ GitHub sync disabled (no token or repo).")
+            return
+        self.enabled = True
+        self.api = f"https://api.github.com/repos/{self.repo}/contents"
+
+    def update_file(self, path, data):
+        if not self.enabled:
+            return
+
+        url = f"{self.api}/{path}"
+        headers = {"Authorization": f"Bearer {self.token}"}
+
+        # Get existing SHA
+        r = requests.get(url, headers=headers)
+        if r.status_code == 200:
+            sha = r.json().get("sha")
+        else:
+            sha = None
+
+        content_b64 = base64.b64encode(
+            json.dumps(data, indent=2).encode()
+        ).decode()
+
+        payload = {"message": "Update processed.json", "content": content_b64}
+        if sha:
+            payload["sha"] = sha
+
+        r = requests.put(url, headers=headers, json=payload)
+        print("✔ pushed to GitHub:", r.status_code)
+
+
+github = GitHubFileManager()
 
 # -------------------------
 # Config
@@ -49,11 +92,16 @@ def save_processed(processed):
     with open(PROCESSED_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
 
+    # ALSO push to GitHub
+    try:
+        github.update_file(PROCESSED_FILE, data)
+    except Exception as e:
+        print("⚠️ GitHub update failed:", e)
+
 # -------------------------
 # DOI regex
 # -------------------------
 DOI_REGEX = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b", re.IGNORECASE)
-
 
 # -------------------------
 # Crossref
@@ -67,25 +115,18 @@ def fetch_crossref_caption(doi: str, max_authors=12) -> str:
     except Exception:
         return f"🔗 DOI: [{doi}](https://doi.org/{doi})"
 
-    # ----- Title -----
     title = data.get("title", [""])[0]
-
-    # ----- Authors -----
     authors = []
     for a in data.get("author", [])[:max_authors]:
         given = a.get("given", "")
         family = a.get("family", "")
-        name = f"{given} {family}".strip()
-        if not name:
-            name = a.get("name")
+        name = f"{given} {family}".strip() or a.get("name", "")
         if name:
             authors.append(name)
     authors_str = ", ".join(authors)
 
-    # ----- Journal -----
     journal = data.get("container-title", [""])[0]
 
-    # ----- Published Date (YYYY-MM-DD or YYYY-MM) -----
     pub_date = ""
     try:
         dp = data["published-print"]["date-parts"][0]
@@ -94,45 +135,29 @@ def fetch_crossref_caption(doi: str, max_authors=12) -> str:
             dp = data["published-online"]["date-parts"][0]
         except:
             dp = []
-
     if dp:
-        if len(dp) == 3:
-            pub_date = f"{dp[0]}-{dp[1]}-{dp[2]}"
-        elif len(dp) == 2:
-            pub_date = f"{dp[0]}-{dp[1]}"
-        elif len(dp) == 1:
-            pub_date = str(dp[0])
+        pub_date = "-".join(str(x) for x in dp)
 
-    # ----- Build caption EXACTLY in your format -----
     caption = f"**{title}**\n"
-
     if authors_str:
         caption += f"📝 **Authors**: {authors_str}\n"
-
     if pub_date:
         caption += f"📅 **Published**: {pub_date}\n"
-
     if journal:
         caption += f"📚 **Journal**: {journal}\n"
-
     caption += f"🔗 **DOI**: [{doi}](https://doi.org/{doi})"
 
-    # Trim if too long
     if len(caption) > 900:
         caption = caption[:897] + "..."
-
     return caption
-
-
 
 # -------------------------
 # Telethon client
 # -------------------------
-if SESSION_STR:
-    client = TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH)
-else:
-    client = TelegramClient("session", API_ID, API_HASH)
-
+client = TelegramClient(
+    StringSession(SESSION_STR) if SESSION_STR else "session",
+    API_ID, API_HASH
+)
 
 # -------------------------
 # Main logic
@@ -163,24 +188,16 @@ async def process_all():
                 if key in processed:
                     continue
 
-                # -------------------------
-                # NEW LOGIC:
-                # Find replies TO this DOI message
-                # -------------------------
-
+                # Find replies TO the DOI message
                 pdf_reply = None
-
-                async for reply in client.iter_messages(
-                    src,
-                    reply_to=msg.id
-                ):
+                async for reply in client.iter_messages(src, reply_to=msg.id):
                     if reply and reply.document:
                         if "pdf" in (reply.document.mime_type or "").lower():
                             pdf_reply = reply
                             break
 
                 if not pdf_reply:
-                    continue  # No PDF reply → skip
+                    continue
 
                 print(f"DOI {doi} → Found PDF reply (msg {pdf_reply.id})")
 
@@ -197,7 +214,7 @@ async def process_all():
                 print(f"Forwarded PDF for DOI {doi}")
 
                 processed.add(key)
-                save_processed(processed)
+                save_processed(processed)     # <-- GitHub sync here
                 time.sleep(RATE_SLEEP)
 
             except Exception as e:
