@@ -114,49 +114,56 @@ DOI_REGEX = re.compile(
 # -------------------------
 # CrossRef Metadata
 # -------------------------
-def fetch_crossref_caption(doi: str, max_authors=12) -> str:
-    url = "https://api.crossref.org/works/" + requests.utils.requote_uri(doi)
-    try:
-        r = requests.get(url, headers={"User-Agent": "doi-bot"}, timeout=15)
-        r.raise_for_status()
-        data = r.json().get("message", {})
-    except Exception:
-        return f"🔗 DOI: [{doi}](https://doi.org/{doi})"
+def fetch_crossref_caption(doi: str) -> str:
+    """
+    Safely fetch metadata from Crossref and build a caption.
+    Never crashes due to missing fields.
+    """
+    url = f"https://api.crossref.org/works/{doi}"
 
-    title = data.get("title", [""])[0]
+    try:
+        r = requests.get(url, timeout=10)
+        r.raise_for_status()
+        item = r.json().get("message", {})
+    except Exception as e:
+        return f"DOI: {doi}"
+
+    # --- Safe extractors ---
+    def safe_list_first(value, default=""):
+        if isinstance(value, list) and len(value) > 0:
+            return value[0]
+        return default
+
+    title = safe_list_first(item.get("title"), "Unknown Title")
+    journal = safe_list_first(item.get("container-title"), "Unknown Journal")
+
+    authors_list = item.get("author", [])
     authors = []
-    for a in data.get("author", [])[:max_authors]:
-        given = a.get("given", "")
-        family = a.get("family", "")
-        name = f"{given} {family}".strip() or a.get("name", "")
+    for a in authors_list:
+        name = a.get("given", "") + " " + a.get("family", "")
+        name = name.strip()
         if name:
             authors.append(name)
-    authors_str = ", ".join(authors)
 
-    journal = data.get("container-title", [""])[0]
+    authors_str = ", ".join(authors) if authors else "Unknown Authors"
 
-    # Published date
-    pub_date = ""
-    try:
-        dp = data["published-print"]["date-parts"][0]
-    except:
-        try:
-            dp = data["published-online"]["date-parts"][0]
-        except:
-            dp = []
-    if dp:
-        pub_date = "-".join(str(x) for x in dp)
+    year = ""
+    for date_key in ["published-print", "published-online", "published"]:
+        if date_key in item:
+            year = safe_list_first(item[date_key].get("date-parts"), ["", "", ""])[0]
+            break
+    if not year:
+        year = "Unknown Year"
 
-    caption = f"**{title}**\n"
-    if authors_str:
-        caption += f"📝 **Authors**: {authors_str}\n"
-    if pub_date:
-        caption += f"📅 **Published**: {pub_date}\n"
-    if journal:
-        caption += f"📚 **Journal**: {journal}\n"
-    caption += f"🔗 **DOI**: [{doi}](https://doi.org/{doi})"
+    # Final caption
+    caption = (
+        f"📄 *{title}*\n"
+        f"📝 {authors_str}\n"
+        f"📚 {journal} ({year})\n"
+        f"🔗 DOI: `{doi}`"
+    )
 
-    return caption[:897] + "..." if len(caption) > 900 else caption
+    return caption
 
 
 # -------------------------
