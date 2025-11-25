@@ -16,6 +16,8 @@ import requests
 
 from telethon import TelegramClient
 from telethon.sessions import StringSession
+from github_manager import push_processed_json
+
 
 # -------------------------
 # Config
@@ -46,8 +48,17 @@ def load_processed():
 
 def save_processed(processed):
     data = [list(x) for x in processed]
+
+    # Save locally
     with open(PROCESSED_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+
+    # Push to GitHub
+    try:
+        push_processed_json(data)
+    except Exception as e:
+        print("GitHub sync error:", e)
+
 
 # -------------------------
 # DOI regex
