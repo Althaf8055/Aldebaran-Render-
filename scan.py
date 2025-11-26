@@ -106,10 +106,10 @@ async def handle_new_message(event):
     try:
         # Forward the PDF as a reply to the DOI message
         await bot_client.forward_messages(
-            chat_id=SOURCE_GROUP_ID,
-            messages=pdf_msg,
-            from_peer=pdf_msg.sender_id,
-            reply_to=event.message.id
+            entity=SOURCE_GROUP_ID,        # Destination chat/group
+            messages=pdf_msg,              # The message object from user account
+            from_peer=pdf_msg.sender_id,   # Original sender
+            reply_to=event.message.id      # Reply to the DOI message
         )
         print("PDF forwarded successfully as a reply!")
     except Exception as e:
