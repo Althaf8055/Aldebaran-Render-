@@ -1,1 +1,1 @@
-worker: python scan.py
+worker: python3 scan.py
