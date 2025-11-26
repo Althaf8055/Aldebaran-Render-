@@ -1,12 +1,8 @@
 import os
 import re
 import json
-from io import BytesIO
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, functions
 from telethon.sessions import StringSession
-from telethon.tl.functions.messages import SendReactionRequest
-from reportlab.pdfgen import canvas
-from reportlab.lib.pagesizes import letter
 
 # ---------------------------------------------------------
 # ENV VARIABLES
@@ -17,6 +13,7 @@ SESSION_STRING = os.getenv("SESSION_STRING")   # USER SESSION
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 SOURCE_GROUP_ID = int(os.getenv("SOURCE_GROUP_ID"))
 
+# Supergroups must be negative
 if SOURCE_GROUP_ID > 0:
     SOURCE_GROUP_ID = -SOURCE_GROUP_ID
 
@@ -53,7 +50,7 @@ def extract_doi(text):
     return dois[0]
 
 # ---------------------------------------------------------
-# FIND ORIGINAL FILE
+# FIND ORIGINAL PDF MESSAGE
 # ---------------------------------------------------------
 async def find_file_in_archive(doi):
     archive = load_archive()
@@ -71,38 +68,12 @@ async def find_file_in_archive(doi):
     return None
 
 # ---------------------------------------------------------
-# CONVERT TO PDF
-# ---------------------------------------------------------
-def convert_to_pdf(file_bytes, original_name):
-    if original_name.lower().endswith(".pdf"):
-        return file_bytes, original_name if original_name.endswith(".pdf") else "document.pdf"
-
-    pdf_buffer = BytesIO()
-    c = canvas.Canvas(pdf_buffer, pagesize=letter)
-    c.setFont("Helvetica", 12)
-    c.drawString(50, 750, f"Converted file: {original_name}")
-    c.setFont("Helvetica", 8)
-    y = 720
-    hex_dump = file_bytes.hex()
-
-    for i in range(0, len(hex_dump), 80):
-        line = hex_dump[i:i+80]
-        c.drawString(50, y, line)
-        y -= 12
-        if y < 50:
-            c.showPage()
-            y = 750
-
-    c.showPage()
-    c.save()
-    return pdf_buffer.getvalue(), "document.pdf"
-
-# ---------------------------------------------------------
 # HANDLE NEW MESSAGE
 # ---------------------------------------------------------
 @user_client.on(events.NewMessage(chats=SOURCE_GROUP_ID))
 async def handle_new_message(event):
-    # Ignore bot messages to prevent infinite loop
+
+    # Prevent infinite loops — ignore bot messages
     bot_me = await bot_client.get_me()
     if event.sender_id == bot_me.id:
         return
@@ -118,37 +89,37 @@ async def handle_new_message(event):
         print("File not found in archive.")
         return
 
-    print("File found. Processing...")
+    print("File found. Sending...")
 
     try:
-        # Download original file
+        # Download PDF into memory
         file_bytes = await original_msg.download_media(file=bytes)
-        original_name = original_msg.file.name or "unnamed.bin"
+        original_name = original_msg.file.name or "document.pdf"
 
-        # Convert to PDF
-        pdf_bytes, pdf_name = convert_to_pdf(file_bytes, original_name)
+        # Ensure .pdf extension
+        if not original_name.lower().endswith(".pdf"):
+            original_name += ".pdf"
 
-        # Send PDF as reply
+        # Send the PDF via bot as a reply
         await bot_client.send_file(
             entity=SOURCE_GROUP_ID,
-            file=pdf_bytes,
+            file=file_bytes,
             caption=original_msg.text or "",
             reply_to=event.message.id,
-            file_name=pdf_name,
+            file_name=original_name,
         )
 
-        # React 👍 using user account
-        peer = await user_client.get_input_entity(event.chat_id)
-        await user_client(SendReactionRequest(
-            peer=peer,
+        # React with thumbs up using user account
+        await user_client(functions.messages.SendReactionRequest(
+            peer=event.message.chat_id,
             msg_id=event.message.id,
             reaction='👍'
         ))
 
-        print("Sent PDF and reacted with 👍 successfully!")
+        print(f"Sent PDF and reacted 👍 for DOI: {doi}")
 
     except Exception as e:
-        print("Error processing DOI message:", e)
+        print("Error handling DOI message:", e)
 
 # ---------------------------------------------------------
 # MAIN
@@ -160,7 +131,7 @@ async def main():
     print("Starting bot client...")
     await bot_client.start(bot_token=BOT_TOKEN)
 
-    print(f"Monitoring group: {SOURCE_GROUP_ID}")
+    print(f"Monitoring source group: {SOURCE_GROUP_ID}")
     await user_client.run_until_disconnected()
 
 # ---------------------------------------------------------
