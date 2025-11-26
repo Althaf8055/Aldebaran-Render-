@@ -118,12 +118,11 @@ async def handle_new_message(event):
         print("PDF sent successfully!")
 
         # 4️⃣ React with 👍 to the original message
-        await bot_client(SetMessageReaction(
-            peer=SOURCE_GROUP_ID,
-            msg_id=event.message.id,
-            reaction=InputEmojiReaction(emoticon="👍"),
-            add=True
-        ))
+         await bot_client.reaction(
+            event.message,  # original message object
+            '👍',           # emoji
+            add=True        # add reaction
+        )
         print("Reacted with 👍 to the original message!")
 
     except Exception as e:
