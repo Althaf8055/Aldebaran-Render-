@@ -52,7 +52,7 @@ def extract_doi(text):
     return dois[0]
 
 # ---------------------------------------------------------
-# FIND PDF IN ARCHIVE (your correct format)
+# FIND PDF IN ARCHIVE
 # ---------------------------------------------------------
 async def find_pdf_in_archive(doi):
     archive = load_archive()
@@ -61,11 +61,10 @@ async def find_pdf_in_archive(doi):
         return None
 
     entries = archive[doi]
-
     if not entries or len(entries) == 0:
         return None
 
-    # Correct format: list of dicts
+    # Use the first entry
     entry = entries[0]
     group_id = int(entry["group_id"])
     message_id = int(entry["message_id"])
@@ -84,7 +83,6 @@ async def find_pdf_in_archive(doi):
 # ---------------------------------------------------------
 @user_client.on(events.NewMessage(chats=SOURCE_GROUP_ID))
 async def handle_new_message(event):
-
     text = event.raw_text
     print("\n------------------------------------------------------")
     print("New message detected!")
@@ -103,19 +101,19 @@ async def handle_new_message(event):
         print("No PDF found in archive for", doi)
         return
 
-    print("PDF located! Sending reply...")
+    print("PDF located! Forwarding as a reply...")
 
     try:
-        await bot_client.send_file(
-            SOURCE_GROUP_ID,
-            pdf_msg.document,
-            caption=pdf_msg.text or "",
-            reply_to=event.message.id,
-            parse_mode="html"
+        # Forward the PDF as a reply to the DOI message
+        await bot_client.forward_messages(
+            chat_id=SOURCE_GROUP_ID,
+            messages=pdf_msg,
+            from_peer=pdf_msg.sender_id,
+            reply_to=event.message.id
         )
-        print("PDF sent successfully!")
+        print("PDF forwarded successfully as a reply!")
     except Exception as e:
-        print("Error sending PDF:", e)
+        print("Error forwarding PDF:", e)
 
 # ---------------------------------------------------------
 # MAIN
