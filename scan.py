@@ -23,7 +23,7 @@ DOI_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# Store archive messages {doi: message_id}
+# Store archive messages {doi: message_info}
 archive_cache = {}
 
 def extract_dois(text: str) -> list:
@@ -40,87 +40,64 @@ def extract_dois(text: str) -> list:
     
     return list(set(dois))
 
-async def index_archive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Index messages from archive channels"""
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle all incoming messages"""
     message = update.message or update.channel_post
     
-    if not message or message.chat_id not in TARGET_GROUP_IDS:
+    if not message:
         return
     
-    # Check if message has a document (PDF)
-    if not message.document:
+    chat_id = message.chat_id
+    
+    logger.info(f"Received message from chat_id: {chat_id}")
+    
+    # Handle archive channel messages (TARGET - store PDFs)
+    if chat_id in TARGET_GROUP_IDS:
+        if message.document:
+            caption = message.caption or ""
+            dois = extract_dois(caption)
+            
+            if dois:
+                for doi in dois:
+                    archive_cache[doi] = {
+                        'message_id': message.message_id,
+                        'chat_id': chat_id
+                    }
+                logger.info(f"✓ Indexed {len(dois)} DOIs from archive: {dois}")
+            else:
+                logger.info(f"PDF in archive has no DOIs in caption")
         return
     
-    # Extract DOIs from caption
-    caption = message.caption or ""
-    dois = extract_dois(caption)
-    
-    if dois:
-        for doi in dois:
-            archive_cache[doi] = {
-                'message_id': message.message_id,
-                'chat_id': message.chat_id
-            }
-        logger.info(f"Indexed {len(dois)} DOIs from archive message {message.message_id}")
-
-async def search_and_forward(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Search for DOI in source channels and forward if found in archive"""
-    message = update.message or update.channel_post
-    
-    if not message or message.chat_id not in SOURCE_GROUP_IDS:
-        return
-    
-    # Extract DOIs from message text
-    text = message.text or message.caption or ""
-    dois = extract_dois(text)
-    
-    if not dois:
-        return
-    
-    logger.info(f"Found {len(dois)} DOIs in source message: {dois}")
-    
-    # Check each DOI against archive
-    for doi in dois:
-        if doi in archive_cache:
-            archive_info = archive_cache[doi]
-            try:
-                # Forward the PDF from archive to source channel
-                await context.bot.forward_message(
-                    chat_id=message.chat_id,
-                    from_chat_id=archive_info['chat_id'],
-                    message_id=archive_info['message_id']
-                )
-                logger.info(f"Forwarded PDF for DOI: {doi}")
-            except Exception as e:
-                logger.error(f"Error forwarding message for DOI {doi}: {e}")
+    # Handle source channel messages (SOURCE - search for DOIs)
+    if chat_id in SOURCE_GROUP_IDS:
+        text = message.text or message.caption or ""
+        dois = extract_dois(text)
+        
+        if dois:
+            logger.info(f"✓ Found {len(dois)} DOIs in source channel: {dois}")
+            
+            # Check each DOI against archive
+            for doi in dois:
+                if doi in archive_cache:
+                    archive_info = archive_cache[doi]
+                    try:
+                        # Forward the PDF from archive to source channel
+                        forwarded = await context.bot.forward_message(
+                            chat_id=chat_id,
+                            from_chat_id=archive_info['chat_id'],
+                            message_id=archive_info['message_id']
+                        )
+                        logger.info(f"✓✓✓ Forwarded PDF for DOI: {doi}")
+                    except Exception as e:
+                        logger.error(f"✗ Error forwarding message for DOI {doi}: {e}")
+                else:
+                    logger.info(f"✗ DOI not found in archive: {doi}")
         else:
-            logger.info(f"DOI not found in archive: {doi}")
-
-async def load_archive(application: Application):
-    """Load existing archive messages on startup"""
-    logger.info("Loading archive messages...")
+            logger.debug(f"No DOIs found in message: {text[:100]}")
+        return
     
-    for target_id in TARGET_GROUP_IDS:
-        try:
-            # Get recent messages from archive channel
-            offset_id = 0
-            count = 0
-            
-            # Fetch messages in batches
-            for _ in range(10):  # Limit to 1000 recent messages (100 per batch)
-                try:
-                    # This is a simplified approach - in production, you'd need to iterate properly
-                    # Telegram bots have limited history access, so consider using a database
-                    break
-                except Exception as e:
-                    logger.error(f"Error loading archive from {target_id}: {e}")
-                    break
-            
-            logger.info(f"Loaded {count} messages from archive {target_id}")
-        except Exception as e:
-            logger.error(f"Error accessing archive channel {target_id}: {e}")
-    
-    logger.info("Archive loading complete")
+    # Message from unknown chat
+    logger.warning(f"Message from unknown chat_id: {chat_id} (not in SOURCE or TARGET lists)")
 
 def main():
     """Start the bot"""
@@ -130,38 +107,23 @@ def main():
     if not SOURCE_GROUP_IDS or not TARGET_GROUP_IDS:
         raise ValueError("SOURCE_GROUP_IDS and TARGET_GROUP_IDS must be configured")
     
-    logger.info(f"Starting bot with {len(SOURCE_GROUP_IDS)} source and {len(TARGET_GROUP_IDS)} target channels")
+    logger.info(f"Starting bot...")
+    logger.info(f"SOURCE channels (monitoring for DOIs): {SOURCE_GROUP_IDS}")
+    logger.info(f"TARGET channels (archive with PDFs): {TARGET_GROUP_IDS}")
     
     # Create application
     application = Application.builder().token(BOT_TOKEN).build()
     
-    # Add handlers
-    # Handler for archive channels (to index PDFs)
+    # Single handler for all messages and channel posts
     application.add_handler(
         MessageHandler(
-            filters.Document.PDF & filters.ChatType.CHANNEL,
-            index_archive_message
-        )
-    )
-    
-    # Handler for source channels (to detect DOIs)
-    application.add_handler(
-        MessageHandler(
-            filters.TEXT & filters.ChatType.CHANNEL,
-            search_and_forward
-        )
-    )
-    
-    # Also check captions in source channels
-    application.add_handler(
-        MessageHandler(
-            filters.CAPTION & filters.ChatType.CHANNEL,
-            search_and_forward
+            filters.ALL,
+            handle_message
         )
     )
     
     # Start the bot
-    logger.info("Bot started successfully")
+    logger.info("✓ Bot started successfully - waiting for messages...")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == '__main__':
