@@ -11,7 +11,6 @@ API_HASH = os.getenv('API_HASH')
 SESSION_STRING = os.getenv('SESSION_STRING')  # User account session
 BOT_TOKEN = os.getenv('BOT_TOKEN')  # Bot token
 SOURCE_GROUP_ID = int(os.getenv('SOURCE_GROUP_ID'))
-ARCHIVE_CHANNEL_ID = int(os.getenv('ARCHIVE_CHANNEL_ID'))
 
 # DOI regex pattern - matches standard DOI format
 DOI_PATTERN = r'\b(10\.\d{4,}(?:\.\d+)*\/(?:(?!["&\'<>])\S)+)\b'
@@ -110,7 +109,6 @@ async def main():
     print("User client started successfully!")
     print("Bot client started successfully!")
     print(f"Monitoring source group: {SOURCE_GROUP_ID}")
-    print(f"Archive channel: {ARCHIVE_CHANNEL_ID}")
     
     # Keep both clients running
     await user_client.run_until_disconnected()
