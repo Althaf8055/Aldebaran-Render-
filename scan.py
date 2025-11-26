@@ -1,130 +1,120 @@
+#!/usr/bin/env python3
+"""
+Telegram DOI Scanner Bot (Railway + GitHub Safe)
+------------------------------------------------
+✔ Monitors SOURCE_GROUP_IDS for DOI messages
+✔ Detects exactly ONE DOI per message
+✔ Searches TARGET_GROUP_IDS (archive channels) for a matching PDF with that DOI in the caption
+✔ Forwards the matched PDF back to the source group
+✔ Stateless — no JSON storage needed
+✔ Fully Bot API compatible
+"""
+
 import os
 import re
 import logging
-from telegram import Update
-from telegram.ext import Application, MessageHandler, filters, ContextTypes
+from telegram import Update, InputFile
+from telegram.ext import (
+    ApplicationBuilder,
+    MessageHandler,
+    ContextTypes,
+    CommandHandler,
+    filters,
+)
+from telegram.constants import ParseMode
 
-# Configure logging
+# --------------------------------------------------------
+# Logging
+# --------------------------------------------------------
 logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
 
-# Environment variables
-BOT_TOKEN = os.getenv('BOT_TOKEN')
-SOURCE_GROUP_IDS = [int(id.strip()) for id in os.getenv('SOURCE_GROUP_IDS', '').split(',') if id.strip()]
-TARGET_GROUP_IDS = [int(id.strip()) for id in os.getenv('TARGET_GROUP_IDS', '').split(',') if id.strip()]
+# --------------------------------------------------------
+# Environment Variables
+# --------------------------------------------------------
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+SOURCE_GROUP_IDS = [int(x.strip()) for x in os.environ.get("SOURCE_GROUP_IDS", "").split(",") if x.strip()]
+TARGET_GROUP_IDS = [int(x.strip()) for x in os.environ.get("TARGET_GROUP_IDS", "").split(",") if x.strip()]
 
-# DOI pattern - matches common DOI formats
-DOI_PATTERN = re.compile(
-    r'(?:https?://)?(?:dx\.)?doi\.org/([^\s]+)|'
-    r'\b(10\.\d{4,}(?:\.\d+)?/[^\s]+)\b',
-    re.IGNORECASE
-)
+DOI_REGEX = r"10\.\d{4,9}/[-._;()/:A-Z0-9]+"
 
-# Store archive messages {doi: message_info}
-archive_cache = {}
-
-def extract_dois(text: str) -> list:
-    """Extract DOIs from text"""
+# --------------------------------------------------------
+# Extract DOI
+# --------------------------------------------------------
+def extract_doi(text: str):
     if not text:
-        return []
-    
-    dois = []
-    matches = DOI_PATTERN.findall(text)
-    for match in matches:
-        doi = match[0] if match[0] else match[1]
-        doi = doi.strip().rstrip('.,;:)')
-        dois.append(doi.lower())
-    
-    return list(set(dois))
+        return None
+    dois = re.findall(DOI_REGEX, text, flags=re.IGNORECASE)
+    if len(dois) == 1:
+        return dois[0]
+    return None
 
+# --------------------------------------------------------
+# Handler for /start
+# --------------------------------------------------------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("DOI Bot is running. Send messages containing DOI.")
+
+# --------------------------------------------------------
+# Main message handler
+# --------------------------------------------------------
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle all incoming messages"""
-    message = update.message or update.channel_post
-    
-    if not message:
-        return
-    
-    chat_id = message.chat_id
-    
-    logger.info(f"Received message from chat_id: {chat_id}")
-    
-    # Handle archive channel messages (TARGET - store PDFs)
-    if chat_id in TARGET_GROUP_IDS:
-        if message.document:
-            caption = message.caption or ""
-            dois = extract_dois(caption)
-            
-            if dois:
-                for doi in dois:
-                    archive_cache[doi] = {
-                        'message_id': message.message_id,
-                        'chat_id': chat_id
-                    }
-                logger.info(f"✓ Indexed {len(dois)} DOIs from archive: {dois}")
-            else:
-                logger.info(f"PDF in archive has no DOIs in caption")
-        return
-    
-    # Handle source channel messages (SOURCE - search for DOIs)
-    if chat_id in SOURCE_GROUP_IDS:
-        text = message.text or message.caption or ""
-        dois = extract_dois(text)
-        
-        if dois:
-            logger.info(f"✓ Found {len(dois)} DOIs in source channel: {dois}")
-            
-            # Check each DOI against archive
-            for doi in dois:
-                if doi in archive_cache:
-                    archive_info = archive_cache[doi]
-                    try:
-                        # Forward the PDF from archive to source channel
-                        forwarded = await context.bot.forward_message(
-                            chat_id=chat_id,
-                            from_chat_id=archive_info['chat_id'],
-                            message_id=archive_info['message_id']
-                        )
-                        logger.info(f"✓✓✓ Forwarded PDF for DOI: {doi}")
-                    except Exception as e:
-                        logger.error(f"✗ Error forwarding message for DOI {doi}: {e}")
-                else:
-                    logger.info(f"✗ DOI not found in archive: {doi}")
-        else:
-            logger.debug(f"No DOIs found in message: {text[:100]}")
-        return
-    
-    # Message from unknown chat
-    logger.warning(f"Message from unknown chat_id: {chat_id} (not in SOURCE or TARGET lists)")
+    msg = update.effective_message
+    chat_id = msg.chat_id
 
-def main():
-    """Start the bot"""
-    if not BOT_TOKEN:
-        raise ValueError("BOT_TOKEN environment variable is required")
-    
-    if not SOURCE_GROUP_IDS or not TARGET_GROUP_IDS:
-        raise ValueError("SOURCE_GROUP_IDS and TARGET_GROUP_IDS must be configured")
-    
-    logger.info(f"Starting bot...")
-    logger.info(f"SOURCE channels (monitoring for DOIs): {SOURCE_GROUP_IDS}")
-    logger.info(f"TARGET channels (archive with PDFs): {TARGET_GROUP_IDS}")
-    
-    # Create application
-    application = Application.builder().token(BOT_TOKEN).build()
-    
-    # Single handler for all messages and channel posts
-    application.add_handler(
-        MessageHandler(
-            filters.ALL,
-            handle_message
-        )
-    )
-    
-    # Start the bot
-    logger.info("✓ Bot started successfully - waiting for messages...")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    # Ignore if not from source groups
+    if chat_id not in SOURCE_GROUP_IDS:
+        return
 
-if __name__ == '__main__':
-    main()
+    doi = extract_doi(msg.text or "")
+    if not doi:
+        return
+
+    logger.info(f"Detected DOI: {doi}")
+
+    # Search archive channels for matching caption
+    for target in TARGET_GROUP_IDS:
+        try:
+            async for m in context.bot.get_chat_history(chat_id=target, limit=4000):
+                if not (m.caption and doi in m.caption):
+                    continue
+
+                if not (m.document and m.document.mime_type == "application/pdf"):
+                    continue
+
+                logger.info(f"Match found in archive channel {target} → forwarding…")
+
+                # Forward PDF with caption
+                await context.bot.send_document(
+                    chat_id=chat_id,
+                    document=m.document.file_id,
+                    caption=m.caption,
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+        except Exception as e:
+            logger.error(f"Error while scanning archive channel {target}: {e}")
+
+    logger.info(f"No match found for DOI {doi}")
+
+# --------------------------------------------------------
+# Bot Setup
+# --------------------------------------------------------
+async def main():
+    application = ApplicationBuilder().token(BOT_TOKEN).build()
+
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+
+    await application.initialize()
+    await application.start()
+    await application.updater.start_polling()
+    await application.updater.idle()
+
+if __name__ == "__main__":
+    import asyncio
+    asyncio.run(main())
