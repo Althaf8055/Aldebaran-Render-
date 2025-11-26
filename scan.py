@@ -28,6 +28,12 @@ user_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 bot_client = TelegramClient("bot", API_ID, API_HASH)
 
 # -------------------------
+# GLOBALS
+# -------------------------
+BOT_ID = None
+USER_ID = None
+
+# -------------------------
 # LOAD ARCHIVE
 # -------------------------
 def load_archive():
@@ -74,44 +80,35 @@ async def find_pdf_in_archive(doi):
 # -------------------------
 @user_client.on(events.NewMessage(chats=SOURCE_GROUP_ID))
 async def handle_new_message(event):
-    # --- Prevent infinite loop: ignore messages sent by bot or user client ---
-    bot_me = await bot_client.get_me()
-    if event.sender_id == bot_me.id:
-        return
-
-    user_me = await user_client.get_me()
-    if event.sender_id == user_me.id:
+    # --- Prevent infinite loop: ignore messages from bot or user client ---
+    if event.sender_id in (BOT_ID, USER_ID):
         return
 
     text = event.raw_text
-    print(f"\nNew message detected: {text}")
-
-    # --- Extract DOI ---
     doi = extract_doi(text)
     if not doi:
         return
 
-    # --- Find PDF in archive ---
     pdf_msg = await find_pdf_in_archive(doi)
     if not pdf_msg:
         print(f"No PDF found for DOI: {doi}")
         return
 
-    print(f"PDF found! Sending as reply...")
+    print(f"PDF found for DOI: {doi}, sending as reply...")
 
     try:
-        # --- Download PDF in-memory ---
+        # Download PDF into memory
         file_bytes = await pdf_msg.download_media(file=bytes)
 
-        # --- Send PDF as true reply with formatting ---
+        # Send PDF as true reply with HTML formatting
         await bot_client.send_file(
-            entity=SOURCE_GROUP_ID,
+            SOURCE_GROUP_ID,
             file=file_bytes,
             caption=pdf_msg.text or "",
             reply_to=event.message.id,
-            parse_mode="markdown"  # preserves bold and hyperlinks
+            parse_mode="html"
         )
-        print("PDF sent successfully as a reply!")
+        print(f"PDF sent successfully for DOI: {doi}")
 
     except Exception as e:
         print(f"Error sending PDF: {e}")
@@ -120,8 +117,14 @@ async def handle_new_message(event):
 # MAIN
 # -------------------------
 async def main():
+    global BOT_ID, USER_ID
     await user_client.start()
     await bot_client.start(bot_token=BOT_TOKEN)
+
+    # Store bot/user IDs once for loop prevention
+    BOT_ID = (await bot_client.get_me()).id
+    USER_ID = (await user_client.get_me()).id
+
     print(f"Monitoring source group: {SOURCE_GROUP_ID}")
     await user_client.run_until_disconnected()
 
