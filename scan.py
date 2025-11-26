@@ -107,10 +107,11 @@ async def handle_new_message(event):
         await bot_client.forward_messages(
             entity=SOURCE_GROUP_ID,
             messages=pdf_msg,
-            from_peer=pdf_msg.sender_id,
-            as_copy=True,             # server-side copy
-            reply_to=event.message.id # true reply
+            from_peer=pdf_msg.chat_id,  # channel/group ID, not sender_id
+            as_copy=True,
+            reply_to=event.message.id
         )
+
         print("PDF sent successfully as a reply via media copy!")
     except Exception as e:
         print("Error sending PDF:", e)
