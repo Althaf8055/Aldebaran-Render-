@@ -113,7 +113,7 @@ async def handle_new_message(event):
             file=file_bytes,
             caption=pdf_msg.text or "",
             reply_to=event.message.id,
-            parse_mode="html"
+            parse_mode="markdown"
         )
         print("PDF sent successfully as a reply!")
     except Exception as e:
