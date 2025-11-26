@@ -100,12 +100,15 @@ async def handle_new_message(event):
         if not original_name.lower().endswith(".pdf"):
             original_name += ".pdf"
 
-        # Send the PDF via bot as a reply
+        # Send the PDF via bot as a reply with proper MIME type
         await bot_client.send_file(
             entity=SOURCE_GROUP_ID,
             file=file_bytes,
             caption=original_msg.text or "",
             reply_to=event.message.id,
+            attributes=[],  # Clear any existing attributes
+            force_document=True,  # Send as document, not as photo
+            mime_type="application/pdf",  # CRITICAL: Set correct MIME type
             file_name=original_name,
         )
 
