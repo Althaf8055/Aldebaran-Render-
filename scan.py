@@ -101,19 +101,23 @@ async def handle_new_message(event):
         print("No PDF found in archive for", doi)
         return
 
-    print("PDF located! Forwarding as a reply...")
+    print("PDF located! Downloading and sending as reply...")
 
     try:
-        # Forward the PDF as a reply to the DOI message
-        await bot_client.forward_messages(
-            entity=SOURCE_GROUP_ID,        # Destination chat/group
-            messages=pdf_msg,              # The message object from user account
-            from_peer=pdf_msg.sender_id,   # Original sender
-            reply_to=event.message.id      # Reply to the DOI message
+        # Download the PDF from the user account into memory
+        file_bytes = await pdf_msg.download_media(file=bytes)
+
+        # Send it via bot as a reply
+        await bot_client.send_file(
+            entity=SOURCE_GROUP_ID,
+            file=file_bytes,
+            caption=pdf_msg.text or "",
+            reply_to=event.message.id,
+            parse_mode="html"
         )
-        print("PDF forwarded successfully as a reply!")
+        print("PDF sent successfully as a reply!")
     except Exception as e:
-        print("Error forwarding PDF:", e)
+        print("Error sending PDF:", e)
 
 # ---------------------------------------------------------
 # MAIN
