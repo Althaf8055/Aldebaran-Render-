@@ -103,10 +103,10 @@ async def handle_new_message(event):
             parse_mode="html",
             reply_to=event.message.id
         )
-
+    
         # 2️⃣ Download PDF into memory
         file_bytes = await pdf_msg.download_media(file=bytes)
-
+    
         # 3️⃣ Send PDF as a reply
         await bot_client.send_file(
             entity=SOURCE_GROUP_ID,
@@ -116,17 +116,18 @@ async def handle_new_message(event):
             parse_mode="html"
         )
         print("PDF sent successfully!")
-
-        # 4️⃣ React with 👍 to the original message
-         await bot_client.reaction(
+    
+        # 4️⃣ React with thumbs up
+        await bot_client.reaction(
             event.message,  # original message object
             '👍',           # emoji
-            add=True        # add reaction
+            add=True
         )
         print("Reacted with 👍 to the original message!")
-
+    
     except Exception as e:
         print("Error handling DOI message:", e)
+
 
 # ---------------------------------------------------------
 # MAIN
