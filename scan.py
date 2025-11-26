@@ -13,7 +13,7 @@ SESSION_STRING = os.getenv("SESSION_STRING")  # USER SESSION
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 SOURCE_GROUP_ID = int(os.getenv("SOURCE_GROUP_ID"))
 
-# Ensure supergroup ID
+# Supergroups must be negative
 if SOURCE_GROUP_ID > 0:
     SOURCE_GROUP_ID = -SOURCE_GROUP_ID
 
@@ -75,30 +75,33 @@ async def find_pdf_in_archive(doi):
 # ---------------------------------------------------------
 @user_client.on(events.NewMessage(chats=SOURCE_GROUP_ID))
 async def handle_new_message(event):
-    text = event.raw_text
-    sender_id = event.sender_id
-    print("\n------------------------------------------------------")
-    print("New message detected!")
-    print("Text:", text)
+    # Prevent infinite loop: ignore bot messages
+    bot_me = await bot_client.get_me()
+    if event.sender_id == bot_me.id:
+        return
 
+    text = event.raw_text
     doi = extract_doi(text)
     if not doi:
-        print("No valid DOI found.")
         return
 
     pdf_msg = await find_pdf_in_archive(doi)
     if not pdf_msg:
-        print(f"No PDF found in archive for DOI {doi}")
         return
 
-    print(f"PDF located for DOI {doi}. Pinging user, sending PDF, and reacting...")
+    # Prepare user mention
+    sender = await event.get_sender()
+    if sender.username:
+        mention = f"@{sender.username}"
+    else:
+        mention = f"[{sender.first_name}](tg://user?id={sender.id})"
 
     try:
-        # 1️⃣ Ping the user in a reply
+        # 1️⃣ Ping the user in Markdown
         await bot_client.send_message(
             entity=SOURCE_GROUP_ID,
-            message=f"<a href='tg://user?id={sender_id}'>Hey!</a>, here's the PDF for DOI: {doi}",
-            parse_mode="html",
+            message=f"{mention}, here's the PDF for DOI: {doi}",
+            parse_mode="markdown",
             reply_to=event.message.id
         )
 
@@ -111,13 +114,13 @@ async def handle_new_message(event):
             file=file_bytes,
             caption=pdf_msg.text or "",
             reply_to=event.message.id,
-            parse_mode="html"
+            parse_mode="markdown"
         )
-        print("PDF sent successfully!")
 
         # 4️⃣ React with thumbs up
         await bot_client.reaction(event.message, '👍', add=True)
-        print("Reacted with 👍 to the original message!")
+
+        print(f"Processed DOI: {doi} for {mention}")
 
     except Exception as e:
         print("Error handling DOI message:", e)
@@ -128,8 +131,10 @@ async def handle_new_message(event):
 async def main():
     print("Starting user client...")
     await user_client.start()
+
     print("Starting bot client...")
     await bot_client.start(bot_token=BOT_TOKEN)
+
     print(f"Monitoring source group: {SOURCE_GROUP_ID}")
     await user_client.run_until_disconnected()
 
