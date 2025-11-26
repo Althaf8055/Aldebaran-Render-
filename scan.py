@@ -89,26 +89,11 @@ async def handle_new_message(event):
     if not pdf_msg:
         return
 
-    # Prepare user mention
-    sender = await event.get_sender()
-    if sender.username:
-        mention = f"@{sender.username}"
-    else:
-        mention = f"[{sender.first_name}](tg://user?id={sender.id})"
-
     try:
-        # 1️⃣ Ping the user in Markdown
-        await bot_client.send_message(
-            entity=SOURCE_GROUP_ID,
-            message=f"{mention}, here's the PDF for DOI: {doi}",
-            parse_mode="markdown",
-            reply_to=event.message.id
-        )
-
-        # 2️⃣ Download PDF into memory
+        # Download PDF into memory
         file_bytes = await pdf_msg.download_media(file=bytes)
 
-        # 3️⃣ Send PDF as a reply
+        # Send PDF as a reply
         await bot_client.send_file(
             entity=SOURCE_GROUP_ID,
             file=file_bytes,
@@ -117,10 +102,10 @@ async def handle_new_message(event):
             parse_mode="markdown"
         )
 
-        # 4️⃣ React with thumbs up
+        # React with thumbs up
         await bot_client.reaction(event.message, '👍', add=True)
 
-        print(f"Processed DOI: {doi} for {mention}")
+        print(f"Processed DOI: {doi} and sent PDF successfully!")
 
     except Exception as e:
         print("Error handling DOI message:", e)
