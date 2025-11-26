@@ -143,9 +143,9 @@ async def handle_new_message(event):
             parse_mode="markdown"
         )
 
-        # React with thumbs up 👍 using user account
+        peer = await user_client.get_input_entity(SOURCE_GROUP_ID)
         await user_client(SendReactionRequest(
-            peer=SOURCE_GROUP_ID,
+            peer=peer,
             msg_id=event.message.id,
             reaction='👍'
         ))
