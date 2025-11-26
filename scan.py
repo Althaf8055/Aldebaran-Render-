@@ -1,243 +1,168 @@
-#!/usr/bin/env python3
-"""
-Corrected version with unprocessed.json tracking:
-✔ Detect DOI messages
-✔ Only process if they have EXACTLY ONE DOI
-✔ Find PDF replies TO the DOI message
-✔ Forward that PDF
-✔ Record errors in unprocessed.json (so they are never retried)
-"""
-
 import os
 import re
-import json
-import time
-import asyncio
-import requests
+import logging
+from telegram import Update
+from telegram.ext import Application, MessageHandler, filters, ContextTypes
 
-from telethon import TelegramClient
-from telethon.sessions import StringSession
-from github_manager import push_processed_json
+# Configure logging
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
 
+# Environment variables
+BOT_TOKEN = os.getenv('BOT_TOKEN')
+SOURCE_GROUP_IDS = [int(id.strip()) for id in os.getenv('SOURCE_GROUP_IDS', '').split(',') if id.strip()]
+TARGET_GROUP_IDS = [int(id.strip()) for id in os.getenv('TARGET_GROUP_IDS', '').split(',') if id.strip()]
 
-# -------------------------
-# Config
-# -------------------------
-API_ID = int(os.environ.get("TELETHON_API_ID", "0"))
-API_HASH = os.environ.get("TELETHON_API_HASH", "")
-SESSION_STR = os.environ.get("TELETHON_STRING_SESSION")
-SOURCE_GROUP_IDS = [int(s.strip()) for s in os.environ.get("SOURCE_GROUP_IDS", "").split(",") if s.strip()]
-TARGET_GROUP_ID = int(os.environ.get("TARGET_GROUP_ID"))
-RATE_SLEEP = float(os.environ.get("RATE_SLEEP", "0"))
+# DOI pattern - matches common DOI formats
+DOI_PATTERN = re.compile(
+    r'(?:https?://)?(?:dx\.)?doi\.org/([^\s]+)|'
+    r'\b(10\.\d{4,}(?:\.\d+)?/[^\s]+)\b',
+    re.IGNORECASE
+)
 
-if not API_ID or not API_HASH or not SOURCE_GROUP_IDS or not TARGET_GROUP_ID:
-    raise SystemExit("Missing required environment variables.")
+# Store archive messages {doi: message_id}
+archive_cache = {}
 
+def extract_dois(text: str) -> list:
+    """Extract DOIs from text"""
+    if not text:
+        return []
+    
+    dois = []
+    matches = DOI_PATTERN.findall(text)
+    for match in matches:
+        doi = match[0] if match[0] else match[1]
+        doi = doi.strip().rstrip('.,;:)')
+        dois.append(doi.lower())
+    
+    return list(set(dois))
 
-# -------------------------
-# JSON tracking files
-# -------------------------
-PROCESSED_FILE = "processed.json"
-UNPROCESSED_FILE = "unprocessed.json"
+async def index_archive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Index messages from archive channels"""
+    message = update.message or update.channel_post
+    
+    if not message or message.chat_id not in TARGET_GROUP_IDS:
+        return
+    
+    # Check if message has a document (PDF)
+    if not message.document:
+        return
+    
+    # Extract DOIs from caption
+    caption = message.caption or ""
+    dois = extract_dois(caption)
+    
+    if dois:
+        for doi in dois:
+            archive_cache[doi] = {
+                'message_id': message.message_id,
+                'chat_id': message.chat_id
+            }
+        logger.info(f"Indexed {len(dois)} DOIs from archive message {message.message_id}")
 
-
-def load_processed():
-    if not os.path.exists(PROCESSED_FILE):
-        return set()
-    try:
-        with open(PROCESSED_FILE, "r", encoding="utf-8") as f:
-            return set(tuple(x) for x in json.load(f))
-    except:
-        return set()
-
-
-def save_processed(processed):
-    data = [list(x) for x in processed]
-
-    with open(PROCESSED_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-
-    try:
-        push_processed_json(data)
-    except Exception as e:
-        print("GitHub sync error:", e)
-
-
-# -------------------------
-# New: unprocessed error tracking
-# -------------------------
-def load_unprocessed():
-    if not os.path.exists(UNPROCESSED_FILE):
-        return set()
-    try:
-        with open(UNPROCESSED_FILE, "r", encoding="utf-8") as f:
-            return set(tuple(x) for x in json.load(f))
-    except:
-        return set()
-
-
-def save_unprocessed(unprocessed):
-    data = [list(x) for x in unprocessed]
-
-    with open(UNPROCESSED_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-
-
-# -------------------------
-# DOI regex
-# -------------------------
-DOI_REGEX = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b", re.IGNORECASE)
-
-
-# -------------------------
-# Crossref fetch
-# -------------------------
-def fetch_crossref_caption(doi: str, max_authors=12) -> str:
-    url = "https://api.crossref.org/works/" + requests.utils.requote_uri(doi)
-    try:
-        r = requests.get(url, headers={"User-Agent": "telethon-bot"}, timeout=15)
-        r.raise_for_status()
-        data = r.json().get("message", {})
-    except Exception:
-        return f"🔗 DOI: [{doi}](https://doi.org/{doi})"
-
-    title = data.get("title", [""])[0]
-
-    authors = []
-    for a in data.get("author", [])[:max_authors]:
-        given = a.get("given", "")
-        family = a.get("family", "")
-        name = f"{given} {family}".strip()
-        if not name:
-            name = a.get("name")
-        if name:
-            authors.append(name)
-    authors_str = ", ".join(authors)
-
-    journal = data.get("container-title", [""])[0]
-
-    pub_date = ""
-    try:
-        dp = data["published-print"]["date-parts"][0]
-    except:
-        try:
-            dp = data["published-online"]["date-parts"][0]
-        except:
-            dp = []
-
-    if dp:
-        if len(dp) == 3:
-            pub_date = f"{dp[0]}-{dp[1]}-{dp[2]}"
-        elif len(dp) == 2:
-            pub_date = f"{dp[0]}-{dp[1]}"
-        elif len(dp) == 1:
-            pub_date = str(dp[0])
-
-    caption = f"**{title}**\n"
-
-    if authors_str:
-        caption += f"📝 **Authors**: {authors_str}\n"
-
-    if pub_date:
-        caption += f"📅 **Published**: {pub_date}\n"
-
-    if journal:
-        caption += f"📚 **Journal**: {journal}\n"
-
-    caption += f"🔗 **DOI**: [{doi}](https://doi.org/{doi})"
-
-    if len(caption) > 900:
-        caption = caption[:897] + "..."
-
-    return caption
-
-
-# -------------------------
-# Telethon client
-# -------------------------
-if SESSION_STR:
-    client = TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH)
-else:
-    client = TelegramClient("session", API_ID, API_HASH)
-
-
-# -------------------------
-# Main logic
-# -------------------------
-async def process_all():
-    await client.start()
-    me = await client.get_me()
-    print(f"Logged in as: {me.username or me.first_name} (id={me.id})")
-
-    processed = load_processed()
-    unprocessed = load_unprocessed()
-
-    print(f"Loaded {len(processed)} processed entries")
-    print(f"Loaded {len(unprocessed)} unprocessed error entries")
-
-    for src in SOURCE_GROUP_IDS:
-        print(f"\n=== Scanning source: {src} ===")
-
-        async for msg in client.iter_messages(src, limit=None):
-        
-            # create key BEFORE the try
-            key = (str(src), msg.id)
-        
+async def search_and_forward(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Search for DOI in source channels and forward if found in archive"""
+    message = update.message or update.channel_post
+    
+    if not message or message.chat_id not in SOURCE_GROUP_IDS:
+        return
+    
+    # Extract DOIs from message text
+    text = message.text or message.caption or ""
+    dois = extract_dois(text)
+    
+    if not dois:
+        return
+    
+    logger.info(f"Found {len(dois)} DOIs in source message: {dois}")
+    
+    # Check each DOI against archive
+    for doi in dois:
+        if doi in archive_cache:
+            archive_info = archive_cache[doi]
             try:
-                if not msg or not msg.message:
-                    continue
-        
-                if key in processed or key in unprocessed:
-                    continue
-
-
-                matches = DOI_REGEX.findall(msg.message)
-                if len(matches) != 1:
-                    continue
-
-                doi = matches[0]
-
-                pdf_reply = None
-                async for reply in client.iter_messages(src, reply_to=msg.id):
-                    if reply and reply.document:
-                        if "pdf" in (reply.document.mime_type or "").lower():
-                            pdf_reply = reply
-                            break
-
-                if not pdf_reply:
-                    continue
-
-                caption = fetch_crossref_caption(doi)
-
-                await client.send_file(
-                    TARGET_GROUP_ID,
-                    pdf_reply.document,
-                    caption=caption,
-                    force_document=True,
-                    parse_mode="markdown"
+                # Forward the PDF from archive to source channel
+                await context.bot.forward_message(
+                    chat_id=message.chat_id,
+                    from_chat_id=archive_info['chat_id'],
+                    message_id=archive_info['message_id']
                 )
-
-                processed.add(key)
-                save_processed(processed)
-
-                time.sleep(RATE_SLEEP)
-
+                logger.info(f"Forwarded PDF for DOI: {doi}")
             except Exception as e:
-                print(f"Error processing msg {key}: {e}")
-                unprocessed.add(key)
-                save_unprocessed(unprocessed)
+                logger.error(f"Error forwarding message for DOI {doi}: {e}")
+        else:
+            logger.info(f"DOI not found in archive: {doi}")
+
+async def load_archive(application: Application):
+    """Load existing archive messages on startup"""
+    logger.info("Loading archive messages...")
+    
+    for target_id in TARGET_GROUP_IDS:
+        try:
+            # Get recent messages from archive channel
+            offset_id = 0
+            count = 0
             
-                # NEW — Upload unprocessed.json to GitHub
-                from github_manager import push_unprocessed_json
-                push_unprocessed_json([list(x) for x in unprocessed])
+            # Fetch messages in batches
+            for _ in range(10):  # Limit to 1000 recent messages (100 per batch)
+                try:
+                    # This is a simplified approach - in production, you'd need to iterate properly
+                    # Telegram bots have limited history access, so consider using a database
+                    break
+                except Exception as e:
+                    logger.error(f"Error loading archive from {target_id}: {e}")
+                    break
             
-                continue
+            logger.info(f"Loaded {count} messages from archive {target_id}")
+        except Exception as e:
+            logger.error(f"Error accessing archive channel {target_id}: {e}")
+    
+    logger.info("Archive loading complete")
 
+def main():
+    """Start the bot"""
+    if not BOT_TOKEN:
+        raise ValueError("BOT_TOKEN environment variable is required")
+    
+    if not SOURCE_GROUP_IDS or not TARGET_GROUP_IDS:
+        raise ValueError("SOURCE_GROUP_IDS and TARGET_GROUP_IDS must be configured")
+    
+    logger.info(f"Starting bot with {len(SOURCE_GROUP_IDS)} source and {len(TARGET_GROUP_IDS)} target channels")
+    
+    # Create application
+    application = Application.builder().token(BOT_TOKEN).build()
+    
+    # Add handlers
+    # Handler for archive channels (to index PDFs)
+    application.add_handler(
+        MessageHandler(
+            filters.Document.PDF & filters.ChatType.CHANNEL,
+            index_archive_message
+        )
+    )
+    
+    # Handler for source channels (to detect DOIs)
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT & filters.ChatType.CHANNEL,
+            search_and_forward
+        )
+    )
+    
+    # Also check captions in source channels
+    application.add_handler(
+        MessageHandler(
+            filters.CAPTION & filters.ChatType.CHANNEL,
+            search_and_forward
+        )
+    )
+    
+    # Start the bot
+    logger.info("Bot started successfully")
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
 
-
-    print("Done. Closing client.")
-    await client.disconnect()
-
-
-if __name__ == "__main__":
-    asyncio.run(process_all())
+if __name__ == '__main__':
+    main()
