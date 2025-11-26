@@ -1,10 +1,8 @@
 import os
 import re
 import json
-import tempfile
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, functions, types
 from telethon.sessions import StringSession
-from pyrogram import Client
 
 # ---------------------------------------------------------
 # ENV VARIABLES
@@ -29,16 +27,6 @@ DOI_PATTERN = r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+"
 # ---------------------------------------------------------
 user_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 bot_client = TelegramClient("bot", API_ID, API_HASH)
-
-# Pyrogram client for reactions (bots can react with Pyrogram)
-temp_dir = tempfile.gettempdir()
-session_file = f"{temp_dir}/bot_reaction_session"
-pyrogram_bot = Client(
-    session_file,
-    api_id=API_ID,
-    api_hash=API_HASH,
-    bot_token=BOT_TOKEN
-)
 
 # ---------------------------------------------------------
 # LOAD ARCHIVE
@@ -113,7 +101,7 @@ async def handle_new_message(event):
             original_name += ".pdf"
 
         # Send the PDF via bot as a reply with proper MIME type
-        sent_message = await bot_client.send_file(
+        await bot_client.send_file(
             entity=SOURCE_GROUP_ID,
             file=file_bytes,
             caption=original_msg.text or "",
@@ -124,13 +112,13 @@ async def handle_new_message(event):
             file_name=original_name,
         )
 
-        # React with thumbs up to the DOI message using Pyrogram
+        # React with thumbs up to the DOI message using user account
         try:
-            await pyrogram_bot.send_reaction(
-                chat_id=SOURCE_GROUP_ID,
-                message_id=event.message.id,
-                emoji="👍"
-            )
+            await user_client(functions.messages.SendReactionRequest(
+                peer=event.chat_id,
+                msg_id=event.id,
+                reaction=[types.ReactionEmoji(emoticon="👍")]  # pass as a list
+            ))
             print(f"Reacted 👍 to DOI message: {doi}")
         except Exception as e:
             print(f"Failed to react to DOI message: {e}")
@@ -148,15 +136,8 @@ async def main():
     print("Starting bot client...")
     await bot_client.start(bot_token=BOT_TOKEN)
 
-    print("Starting Pyrogram bot for reactions...")
-    await pyrogram_bot.start()
-
     print(f"Monitoring source group: {SOURCE_GROUP_ID}")
-    
-    try:
-        await user_client.run_until_disconnected()
-    finally:
-        await pyrogram_bot.stop()
+    await user_client.run_until_disconnected()
 
 # ---------------------------------------------------------
 # RUN
