@@ -3,8 +3,6 @@ import re
 import json
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-from telethon.tl.functions.messages import SetMessageReaction
-from telethon.tl.types import InputEmojiReaction
 
 # ---------------------------------------------------------
 # ENV VARIABLES
@@ -52,7 +50,7 @@ def extract_doi(text):
     return dois[0]
 
 # ---------------------------------------------------------
-# FIND PDF
+# FIND PDF IN ARCHIVE
 # ---------------------------------------------------------
 async def find_pdf_in_archive(doi):
     archive = load_archive()
@@ -96,17 +94,17 @@ async def handle_new_message(event):
     print(f"PDF located for DOI {doi}. Pinging user, sending PDF, and reacting...")
 
     try:
-        # 1️⃣ Ping the user
+        # 1️⃣ Ping the user in a reply
         await bot_client.send_message(
             entity=SOURCE_GROUP_ID,
             message=f"<a href='tg://user?id={sender_id}'>Hey!</a>, here's the PDF for DOI: {doi}",
             parse_mode="html",
             reply_to=event.message.id
         )
-    
+
         # 2️⃣ Download PDF into memory
         file_bytes = await pdf_msg.download_media(file=bytes)
-    
+
         # 3️⃣ Send PDF as a reply
         await bot_client.send_file(
             entity=SOURCE_GROUP_ID,
@@ -116,18 +114,13 @@ async def handle_new_message(event):
             parse_mode="html"
         )
         print("PDF sent successfully!")
-    
+
         # 4️⃣ React with thumbs up
-        await bot_client.reaction(
-            event.message,  # original message object
-            '👍',           # emoji
-            add=True
-        )
+        await bot_client.reaction(event.message, '👍', add=True)
         print("Reacted with 👍 to the original message!")
-    
+
     except Exception as e:
         print("Error handling DOI message:", e)
-
 
 # ---------------------------------------------------------
 # MAIN
