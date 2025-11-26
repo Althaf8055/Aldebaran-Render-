@@ -8,32 +8,32 @@ from telethon.tl.functions.messages import SendReactionRequest
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import letter
 
-# -----------------------------
+# ---------------------------------------------------------
 # ENV VARIABLES
-# -----------------------------
+# ---------------------------------------------------------
 API_ID = int(os.getenv("API_ID"))
 API_HASH = os.getenv("API_HASH")
-SESSION_STRING = os.getenv("SESSION_STRING")  # User account session
+SESSION_STRING = os.getenv("SESSION_STRING")   # USER SESSION
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 SOURCE_GROUP_ID = int(os.getenv("SOURCE_GROUP_ID"))
 
 if SOURCE_GROUP_ID > 0:
-    SOURCE_GROUP_ID = -SOURCE_GROUP_ID  # Ensure supergroup negative
+    SOURCE_GROUP_ID = -SOURCE_GROUP_ID
 
-# -----------------------------
+# ---------------------------------------------------------
 # DOI REGEX
-# -----------------------------
+# ---------------------------------------------------------
 DOI_PATTERN = r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+"
 
-# -----------------------------
+# ---------------------------------------------------------
 # INIT CLIENTS
-# -----------------------------
+# ---------------------------------------------------------
 user_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 bot_client = TelegramClient("bot", API_ID, API_HASH)
 
-# -----------------------------
+# ---------------------------------------------------------
 # LOAD ARCHIVE
-# -----------------------------
+# ---------------------------------------------------------
 def load_archive():
     try:
         with open("archive.json", "r", encoding="utf-8") as f:
@@ -41,9 +41,9 @@ def load_archive():
     except FileNotFoundError:
         return {}
 
-# -----------------------------
+# ---------------------------------------------------------
 # EXTRACT DOI
-# -----------------------------
+# ---------------------------------------------------------
 def extract_doi(text):
     if not text:
         return None
@@ -52,18 +52,16 @@ def extract_doi(text):
         return None
     return dois[0]
 
-# -----------------------------
+# ---------------------------------------------------------
 # FIND ORIGINAL FILE
-# -----------------------------
+# ---------------------------------------------------------
 async def find_file_in_archive(doi):
     archive = load_archive()
     if doi not in archive:
         return None
-
     entry = archive[doi][0]
     group_id = int(entry["group_id"])
     message_id = int(entry["message_id"])
-
     try:
         msg = await user_client.get_messages(group_id, ids=message_id)
         if msg and msg.document:
@@ -72,25 +70,21 @@ async def find_file_in_archive(doi):
         print(f"Error fetching archived message {message_id}: {e}")
     return None
 
-# -----------------------------
-# CONVERT ANY FILE TO PDF
-# -----------------------------
+# ---------------------------------------------------------
+# CONVERT TO PDF
+# ---------------------------------------------------------
 def convert_to_pdf(file_bytes, original_name):
-    # If already PDF, return as is
     if original_name.lower().endswith(".pdf"):
-        return file_bytes, original_name
+        return file_bytes, original_name if original_name.endswith(".pdf") else "document.pdf"
 
     pdf_buffer = BytesIO()
     c = canvas.Canvas(pdf_buffer, pagesize=letter)
-
-    # Header
     c.setFont("Helvetica", 12)
     c.drawString(50, 750, f"Converted file: {original_name}")
-
-    # Embed file bytes as hex
     c.setFont("Helvetica", 8)
     y = 720
     hex_dump = file_bytes.hex()
+
     for i in range(0, len(hex_dump), 80):
         line = hex_dump[i:i+80]
         c.drawString(50, y, line)
@@ -103,13 +97,12 @@ def convert_to_pdf(file_bytes, original_name):
     c.save()
     return pdf_buffer.getvalue(), "document.pdf"
 
-# -----------------------------
+# ---------------------------------------------------------
 # HANDLE NEW MESSAGE
-# -----------------------------
+# ---------------------------------------------------------
 @user_client.on(events.NewMessage(chats=SOURCE_GROUP_ID))
 async def handle_new_message(event):
-
-    # Prevent infinite loops by ignoring bot messages
+    # Ignore bot messages to prevent infinite loop
     bot_me = await bot_client.get_me()
     if event.sender_id == bot_me.id:
         return
@@ -125,6 +118,8 @@ async def handle_new_message(event):
         print("File not found in archive.")
         return
 
+    print("File found. Processing...")
+
     try:
         # Download original file
         file_bytes = await original_msg.download_media(file=bytes)
@@ -133,17 +128,17 @@ async def handle_new_message(event):
         # Convert to PDF
         pdf_bytes, pdf_name = convert_to_pdf(file_bytes, original_name)
 
-        # Send PDF as reply via bot
+        # Send PDF as reply
         await bot_client.send_file(
             entity=SOURCE_GROUP_ID,
             file=pdf_bytes,
             caption=original_msg.text or "",
             reply_to=event.message.id,
             file_name=pdf_name,
-            parse_mode="markdown"
         )
 
-        peer = await user_client.get_input_entity(SOURCE_GROUP_ID)
+        # React 👍 using user account
+        peer = await user_client.get_input_entity(event.chat_id)
         await user_client(SendReactionRequest(
             peer=peer,
             msg_id=event.message.id,
@@ -155,9 +150,9 @@ async def handle_new_message(event):
     except Exception as e:
         print("Error processing DOI message:", e)
 
-# -----------------------------
+# ---------------------------------------------------------
 # MAIN
-# -----------------------------
+# ---------------------------------------------------------
 async def main():
     print("Starting user client...")
     await user_client.start()
@@ -168,9 +163,9 @@ async def main():
     print(f"Monitoring group: {SOURCE_GROUP_ID}")
     await user_client.run_until_disconnected()
 
-# -----------------------------
+# ---------------------------------------------------------
 # RUN
-# -----------------------------
+# ---------------------------------------------------------
 if __name__ == "__main__":
     with user_client:
         user_client.loop.run_until_complete(main())
