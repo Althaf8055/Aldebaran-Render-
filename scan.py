@@ -5,7 +5,7 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
 # ---------------------------------------------------------
-# LOAD ENV VARIABLES
+# ENV VARIABLES
 # ---------------------------------------------------------
 API_ID = int(os.getenv('API_ID'))
 API_HASH = os.getenv('API_HASH')
@@ -18,7 +18,7 @@ if SOURCE_GROUP_ID > 0:
     SOURCE_GROUP_ID = -SOURCE_GROUP_ID
 
 # ---------------------------------------------------------
-# DOI REGEX (stable)
+# DOI REGEX
 # ---------------------------------------------------------
 DOI_PATTERN = r'10\.\d{4,9}/[-._;()/:A-Za-z0-9]+'
 
@@ -29,7 +29,7 @@ user_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 bot_client = TelegramClient("bot", API_ID, API_HASH)
 
 # ---------------------------------------------------------
-# LOAD ARCHIVE
+# LOAD ARCHIVE.JSON
 # ---------------------------------------------------------
 def load_archive():
     try:
@@ -52,12 +52,7 @@ def extract_doi(text):
     return dois[0]
 
 # ---------------------------------------------------------
-# FIND PDF IN ARCHIVE
-# Supports archive.json like:
-# [
-#   ["-1001143619054", 306379],
-#   ["-1001143619054", 302178]
-# ]
+# FIND PDF IN ARCHIVE (your correct format)
 # ---------------------------------------------------------
 async def find_pdf_in_archive(doi):
     archive = load_archive()
@@ -66,31 +61,33 @@ async def find_pdf_in_archive(doi):
         return None
 
     entries = archive[doi]
-    if not entries:
+
+    if not entries or len(entries) == 0:
         return None
 
-    # Expect: ["group_id", message_id]
-    group_id = int(entries[0][0])
-    message_id = int(entries[0][1])
+    # Correct format: list of dicts
+    entry = entries[0]
+    group_id = int(entry["group_id"])
+    message_id = int(entry["message_id"])
 
     try:
         msg = await user_client.get_messages(group_id, ids=message_id)
         if msg and msg.document:
             return msg
     except Exception as e:
-        print(f"Error fetching message {message_id} from archive: {e}")
+        print(f"Error fetching archive message {message_id}: {e}")
 
     return None
 
 # ---------------------------------------------------------
-# MESSAGE HANDLER
+# HANDLE NEW MESSAGE
 # ---------------------------------------------------------
 @user_client.on(events.NewMessage(chats=SOURCE_GROUP_ID))
 async def handle_new_message(event):
 
     text = event.raw_text
-    print("------------------------------------------------------")
-    print("New message received!")
+    print("\n------------------------------------------------------")
+    print("New message detected!")
     print("Text:", text)
 
     doi = extract_doi(text)
@@ -100,14 +97,13 @@ async def handle_new_message(event):
         print("No valid DOI found.")
         return
 
-    # Search in archive
     pdf_msg = await find_pdf_in_archive(doi)
 
     if not pdf_msg:
-        print("No PDF found in archive for:", doi)
+        print("No PDF found in archive for", doi)
         return
 
-    print("PDF found. Sending reply...")
+    print("PDF located! Sending reply...")
 
     try:
         await bot_client.send_file(
@@ -118,23 +114,21 @@ async def handle_new_message(event):
             parse_mode="html"
         )
         print("PDF sent successfully!")
-
     except Exception as e:
         print("Error sending PDF:", e)
 
 # ---------------------------------------------------------
-# MAIN LOOP
+# MAIN
 # ---------------------------------------------------------
 async def main():
-    print("Starting USER client...")
+    print("Starting user client...")
     await user_client.start()
 
-    print("Starting BOT client...")
+    print("Starting bot client...")
     await bot_client.start(bot_token=BOT_TOKEN)
 
-    print("Both clients started!")
-    print("Monitoring group:", SOURCE_GROUP_ID)
-    print("Waiting for messages...")
+    print("Both clients active!")
+    print(f"Monitoring source group: {SOURCE_GROUP_ID}")
 
     await user_client.run_until_disconnected()
 
