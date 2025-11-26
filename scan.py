@@ -104,17 +104,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # --------------------------------------------------------
 # Bot Setup
 # --------------------------------------------------------
-async def main():
+def main():
     application = ApplicationBuilder().token(BOT_TOKEN).build()
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    await application.initialize()
-    await application.start()
-    await application.updater.start_polling()
-    await application.updater.idle()
+    application.run_polling()
 
 if __name__ == "__main__":
+    main()
     import asyncio
     asyncio.run(main())
