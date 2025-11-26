@@ -2,17 +2,17 @@ import os
 import re
 import json
 from io import BytesIO
-from telethon import TelegramClient, events, functions, types
+from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-from reportlab.pdfgen import canvas
-from reportlab.lib.pagesizes import letter
+from telethon.tl.functions.messages import SendReactionRequest
+from telethon.tl.types import InputReactionEmoji
 
 # ---------------------------------------------------------
 # ENV VARIABLES
 # ---------------------------------------------------------
 API_ID = int(os.getenv("API_ID"))
 API_HASH = os.getenv("API_HASH")
-SESSION_STRING = os.getenv("SESSION_STRING")   # USER SESSION
+SESSION_STRING = os.getenv("SESSION_STRING")   # User session for reactions
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 SOURCE_GROUP_ID = int(os.getenv("SOURCE_GROUP_ID"))
 
@@ -27,8 +27,8 @@ DOI_PATTERN = r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+"
 # ---------------------------------------------------------
 # INIT CLIENTS
 # ---------------------------------------------------------
-user_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-bot_client = TelegramClient("bot", API_ID, API_HASH)
+user_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)  # User for reactions
+bot_client = TelegramClient("bot", API_ID, API_HASH)  # Bot for sending files
 
 # ---------------------------------------------------------
 # LOAD ARCHIVE
@@ -52,7 +52,7 @@ def extract_doi(text):
     return dois[0]
 
 # ---------------------------------------------------------
-# FIND ORIGINAL MESSAGE
+# FIND FILE IN ARCHIVE
 # ---------------------------------------------------------
 async def find_file_in_archive(doi):
     archive = load_archive()
@@ -70,101 +70,65 @@ async def find_file_in_archive(doi):
     return None
 
 # ---------------------------------------------------------
-# CONVERT ANY FILE TO PDF
-# ---------------------------------------------------------
-def convert_to_pdf(file_bytes, original_name):
-    # If already PDF → return as is
-    if original_name.lower().endswith(".pdf"):
-        return file_bytes, original_name
-
-    pdf_buffer = BytesIO()
-    c = canvas.Canvas(pdf_buffer, pagesize=letter)
-    c.setFont("Helvetica", 12)
-    c.drawString(50, 750, f"Converted file: {original_name}")
-
-    # Embed raw bytes as text (hex) – generic fallback
-    c.setFont("Helvetica", 8)
-    y = 720
-    hex_dump = file_bytes.hex()
-    for i in range(0, len(hex_dump), 80):
-        line = hex_dump[i:i+80]
-        c.drawString(50, y, line)
-        y -= 12
-        if y < 50:
-            c.showPage()
-            y = 750
-
-    c.showPage()
-    c.save()
-    return pdf_buffer.getvalue(), original_name.rsplit(".", 1)[0] + ".pdf"
-
-# ---------------------------------------------------------
 # HANDLE NEW MESSAGE
 # ---------------------------------------------------------
-@user_client.on(events.NewMessage(chats=SOURCE_GROUP_ID))
+@bot_client.on(events.NewMessage(chats=SOURCE_GROUP_ID))
 async def handle_new_message(event):
-    bot_me = await bot_client.get_me()
-    if event.sender_id == bot_me.id:
-        return  # prevent infinite loop
-
     doi = extract_doi(event.raw_text)
     if not doi:
         return
 
-    print(f"\nDOI detected: {doi}")
+    print(f"DOI detected: {doi}")
+
     original_msg = await find_file_in_archive(doi)
     if not original_msg:
         print("File not found in archive.")
         return
 
-    print("File found. Processing...")
-
     try:
-        # Download original file
-        file_bytes = await original_msg.download_media(file=bytes)
-        original_name = original_msg.file.name or "unnamed.bin"
+        # Download file into memory
+        file_bytes = await original_msg.download_media(file=BytesIO)
+        original_name = original_msg.file.name or "unnamed"
+        # Ensure filename ends with .pdf
+        if not original_name.lower().endswith(".pdf"):
+            original_name += ".pdf"
 
-        # Convert to PDF if needed
-        pdf_bytes, pdf_name = convert_to_pdf(file_bytes, original_name)
-
-        # Send PDF back as reply
+        # Send as reply
         await bot_client.send_file(
             entity=SOURCE_GROUP_ID,
-            file=pdf_bytes,
+            file=file_bytes,
             caption=original_msg.text or "",
             reply_to=event.message.id,
-            file_name=pdf_name,
-            parse_mode="markdown"
+            file_name=original_name
         )
 
-        # React with 👍 using SendReactionRequest
-        await bot_client(functions.messages.SendReactionRequest(
-            peer=event.chat_id,
-            msg_id=event.message.id,
-            reaction=types.ReactionEmoji('👍')
-        ))
+        print("File sent successfully!")
 
-        print("Sent PDF successfully and reacted with 👍!")
+        # React with thumbs up via user account
+        await user_client(SendReactionRequest(
+            peer=SOURCE_GROUP_ID,
+            msg_id=event.message.id,
+            reaction=InputReactionEmoji('👍')
+        ))
+        print("Reacted with 👍 using user account!")
 
     except Exception as e:
-        print("Error sending file:", e)
+        print("Error sending file or reacting:", e)
 
 # ---------------------------------------------------------
 # MAIN
 # ---------------------------------------------------------
 async def main():
-    print("Starting user client...")
+    print("Starting user client (for reactions)...")
     await user_client.start()
-
-    print("Starting bot client...")
+    print("Starting bot client (for sending files)...")
     await bot_client.start(bot_token=BOT_TOKEN)
-
     print(f"Monitoring group: {SOURCE_GROUP_ID}")
-    await user_client.run_until_disconnected()
+    await bot_client.run_until_disconnected()
 
 # ---------------------------------------------------------
 # RUN
 # ---------------------------------------------------------
 if __name__ == "__main__":
-    with user_client:
-        user_client.loop.run_until_complete(main())
+    with bot_client:
+        bot_client.loop.run_until_complete(main())
