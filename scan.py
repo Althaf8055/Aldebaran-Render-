@@ -7,20 +7,19 @@ from telethon.sessions import StringSession
 # ---------------------------------------------------------
 # ENV VARIABLES
 # ---------------------------------------------------------
-API_ID = int(os.getenv('API_ID'))
-API_HASH = os.getenv('API_HASH')
-SESSION_STRING = os.getenv('SESSION_STRING')  # USER SESSION
-BOT_TOKEN = os.getenv('BOT_TOKEN')
-SOURCE_GROUP_ID = int(os.getenv('SOURCE_GROUP_ID'))
+API_ID = int(os.getenv("API_ID"))
+API_HASH = os.getenv("API_HASH")
+SESSION_STRING = os.getenv("SESSION_STRING")  # User account
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+SOURCE_GROUP_ID = int(os.getenv("SOURCE_GROUP_ID"))
 
-# Supergroups must be negative
 if SOURCE_GROUP_ID > 0:
-    SOURCE_GROUP_ID = -SOURCE_GROUP_ID
+    SOURCE_GROUP_ID = -SOURCE_GROUP_ID  # supergroup correction
 
 # ---------------------------------------------------------
 # DOI REGEX
 # ---------------------------------------------------------
-DOI_PATTERN = r'10\.\d{4,9}/[-._;()/:A-Za-z0-9]+'
+DOI_PATTERN = r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+"
 
 # ---------------------------------------------------------
 # INIT CLIENTS
@@ -33,6 +32,9 @@ bot_client = TelegramClient("bot", API_ID, API_HASH)
 # ---------------------------------------------------------
 BOT_ID = None
 USER_ID = None
+
+# Store mapping from DOI to original message ID
+doi_message_map = {}
 
 # ---------------------------------------------------------
 # LOAD ARCHIVE.JSON
@@ -77,22 +79,19 @@ async def find_pdf_in_archive(doi):
     return None
 
 # ---------------------------------------------------------
-# HANDLE NEW MESSAGE
+# USER CLIENT HANDLER
 # ---------------------------------------------------------
 @user_client.on(events.NewMessage(chats=SOURCE_GROUP_ID))
 async def handle_new_message(event):
-    # Ignore messages sent by the bot or user client
-    if event.sender_id in (BOT_ID, USER_ID):
+    global doi_message_map
+
+    # Ignore messages sent by the user or bot itself
+    if event.sender_id in (USER_ID, BOT_ID):
         return
 
     text = event.raw_text
-    print("\n------------------------------------------------------")
-    print("New message detected!")
-    print("Text:", text)
-
     doi = extract_doi(text)
     if not doi:
-        print("No valid DOI found.")
         return
 
     pdf_msg = await find_pdf_in_archive(doi)
@@ -100,34 +99,72 @@ async def handle_new_message(event):
         print(f"No PDF found in archive for {doi}")
         return
 
-    print("PDF located! Sending as reply using media copy...")
+    print(f"PDF found for DOI: {doi}, sending to bot...")
+
+    # Store original message ID to map DOI → source message
+    doi_message_map[doi] = event.message.id
 
     try:
-        # Forward/copy the PDF to the same group as a reply (server-side copy)
-        await bot_client.forward_messages(
-            entity=SOURCE_GROUP_ID,
-            messages=pdf_msg,
-            from_peer=pdf_msg.chat_id,  # channel/group ID, not sender_id
-            as_copy=True,
-            reply_to=event.message.id
+        # Send PDF to bot as private message
+        await user_client.send_file(
+            BOT_ID,
+            pdf_msg.document,
+            caption=pdf_msg.text or doi,
+            parse_mode="html",
+            force_document=True
         )
-
-        print("PDF sent successfully as a reply via media copy!")
+        # Optionally send DOI as separate message to bot (if needed)
+        await user_client.send_message(BOT_ID, f"DOI:{doi}")
+        print(f"PDF sent to bot for DOI: {doi}")
     except Exception as e:
-        print("Error sending PDF:", e)
+        print(f"Error sending PDF to bot: {e}")
+
+# ---------------------------------------------------------
+# BOT CLIENT HANDLER
+# ---------------------------------------------------------
+@bot_client.on(events.NewMessage(from_users=USER_ID))
+async def handle_from_user(event):
+    # This handler listens for PDFs sent by the user client
+    try:
+        # Find DOI in caption or in next message
+        doi = None
+        if event.message.document and event.message.caption:
+            doi = extract_doi(event.message.caption)
+        elif event.message.text and event.message.text.startswith("DOI:"):
+            doi = event.message.text.split("DOI:")[1].strip()
+
+        if not doi or doi not in doi_message_map:
+            return
+
+        original_message_id = doi_message_map[doi]
+
+        # Send PDF as reply to the original message in source group
+        await bot_client.send_file(
+            SOURCE_GROUP_ID,
+            file=event.message.document,
+            caption=event.message.caption or "",
+            reply_to=original_message_id,
+            parse_mode="html"
+        )
+        print(f"PDF sent as reply for DOI: {doi}")
+
+        # Remove DOI from map
+        doi_message_map.pop(doi, None)
+
+    except Exception as e:
+        print(f"Error sending PDF as reply: {e}")
 
 # ---------------------------------------------------------
 # MAIN
 # ---------------------------------------------------------
 async def main():
     global BOT_ID, USER_ID
+
     print("Starting user client...")
     await user_client.start()
-
     print("Starting bot client...")
     await bot_client.start(bot_token=BOT_TOKEN)
 
-    # Store IDs once to prevent infinite loops
     BOT_ID = (await bot_client.get_me()).id
     USER_ID = (await user_client.get_me()).id
 
