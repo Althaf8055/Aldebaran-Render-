@@ -3,116 +3,144 @@ import re
 import json
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-from telethon.tl.types import DocumentAttributeFilename
 
-# Load environment variables
-API_ID = os.getenv('API_ID')
+# ---------------------------------------------------------
+# LOAD ENV VARIABLES
+# ---------------------------------------------------------
+API_ID = int(os.getenv('API_ID'))
 API_HASH = os.getenv('API_HASH')
-SESSION_STRING = os.getenv('SESSION_STRING')  # User account session
-BOT_TOKEN = os.getenv('BOT_TOKEN')  # Bot token
+SESSION_STRING = os.getenv('SESSION_STRING')  # USER SESSION
+BOT_TOKEN = os.getenv('BOT_TOKEN')
 SOURCE_GROUP_ID = int(os.getenv('SOURCE_GROUP_ID'))
 
-# DOI regex pattern - matches standard DOI format
-DOI_PATTERN = r'\b(10\.\d{4,}(?:\.\d+)*\/(?:(?!["&\'<>])\S)+)\b'
+# Supergroups must be negative
+if SOURCE_GROUP_ID > 0:
+    SOURCE_GROUP_ID = -SOURCE_GROUP_ID
 
-# Initialize user client (for fetching from archive)
+# ---------------------------------------------------------
+# DOI REGEX (stable)
+# ---------------------------------------------------------
+DOI_PATTERN = r'10\.\d{4,9}/[-._;()/:A-Za-z0-9]+'
+
+# ---------------------------------------------------------
+# INIT CLIENTS
+# ---------------------------------------------------------
 user_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+bot_client = TelegramClient("bot", API_ID, API_HASH)
 
-# Initialize bot client (for sending to source group)
-bot_client = TelegramClient('bot', API_ID, API_HASH)
-
-# Load archive.json
+# ---------------------------------------------------------
+# LOAD ARCHIVE
+# ---------------------------------------------------------
 def load_archive():
     try:
-        with open('archive.json', 'r', encoding='utf-8') as f:
+        with open("archive.json", "r", encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError:
         return {}
 
-# Extract DOI from message
+# ---------------------------------------------------------
+# EXTRACT DOI
+# ---------------------------------------------------------
 def extract_doi(text):
     if not text:
         return None
-    
-    # Find all DOIs in the message
+
     dois = re.findall(DOI_PATTERN, text, re.IGNORECASE)
-    
-    # Return None if there are multiple DOIs or no DOIs
     if len(dois) != 1:
         return None
-    
-    return dois[0].lower()
 
-# Search for PDF in archive channel using user account
+    return dois[0]
+
+# ---------------------------------------------------------
+# FIND PDF IN ARCHIVE
+# Supports archive.json like:
+# [
+#   ["-1001143619054", 306379],
+#   ["-1001143619054", 302178]
+# ]
+# ---------------------------------------------------------
 async def find_pdf_in_archive(doi):
     archive = load_archive()
-    
-    # Check if DOI exists in archive.json
-    if doi in archive:
-        # Get the first entry from the array (to avoid duplicates)
-        entries = archive[doi]
-        if entries and len(entries) > 0:
-            first_entry = entries[0]
-            group_id = first_entry.get('group_id')
-            message_id = first_entry.get('message_id')
-            
-            try:
-                # Fetch the message from the archive channel using USER account
-                message = await user_client.get_messages(group_id, ids=message_id)
-                if message and message.document:
-                    return message
-            except Exception as e:
-                print(f"Error fetching message {message_id} from group {group_id}: {e}")
-    
+
+    if doi not in archive:
+        return None
+
+    entries = archive[doi]
+    if not entries:
+        return None
+
+    # Expect: ["group_id", message_id]
+    group_id = int(entries[0][0])
+    message_id = int(entries[0][1])
+
+    try:
+        msg = await user_client.get_messages(group_id, ids=message_id)
+        if msg and msg.document:
+            return msg
+    except Exception as e:
+        print(f"Error fetching message {message_id} from archive: {e}")
+
     return None
 
-# User client monitors the source group
+# ---------------------------------------------------------
+# MESSAGE HANDLER
+# ---------------------------------------------------------
 @user_client.on(events.NewMessage(chats=SOURCE_GROUP_ID))
 async def handle_new_message(event):
+
+    text = event.raw_text
+    print("------------------------------------------------------")
+    print("New message received!")
+    print("Text:", text)
+
+    doi = extract_doi(text)
+    print("Extracted DOI:", doi)
+
+    if not doi:
+        print("No valid DOI found.")
+        return
+
+    # Search in archive
+    pdf_msg = await find_pdf_in_archive(doi)
+
+    if not pdf_msg:
+        print("No PDF found in archive for:", doi)
+        return
+
+    print("PDF found. Sending reply...")
+
     try:
-        # Extract DOI from the message
-        doi = extract_doi(event.message.text)
-        
-        if not doi:
-            return  # Ignore if no DOI or multiple DOIs found
-        
-        print(f"DOI detected: {doi}")
-        
-        # Search for PDF in archive using user account
-        archive_message = await find_pdf_in_archive(doi)
-        
-        if not archive_message:
-            print(f"No PDF found for DOI: {doi}")
-            return  # Ignore if DOI not found in archive
-        
-        print(f"PDF found for DOI: {doi}, sending via bot...")
-        
-        # Send the PDF as a reply using the BOT
         await bot_client.send_file(
             SOURCE_GROUP_ID,
-            archive_message.document,
-            caption=archive_message.text,
+            pdf_msg.document,
+            caption=pdf_msg.text or "",
             reply_to=event.message.id,
-            parse_mode='html'  # Preserves bold and hyperlinks
+            parse_mode="html"
         )
-        
-        print(f"PDF sent successfully for DOI: {doi}")
-        
-    except Exception as e:
-        print(f"Error handling message: {e}")
+        print("PDF sent successfully!")
 
+    except Exception as e:
+        print("Error sending PDF:", e)
+
+# ---------------------------------------------------------
+# MAIN LOOP
+# ---------------------------------------------------------
 async def main():
-    # Start both clients
+    print("Starting USER client...")
     await user_client.start()
+
+    print("Starting BOT client...")
     await bot_client.start(bot_token=BOT_TOKEN)
-    
-    print("User client started successfully!")
-    print("Bot client started successfully!")
-    print(f"Monitoring source group: {SOURCE_GROUP_ID}")
-    
-    # Keep both clients running
+
+    print("Both clients started!")
+    print("Monitoring group:", SOURCE_GROUP_ID)
+    print("Waiting for messages...")
+
     await user_client.run_until_disconnected()
 
-if __name__ == '__main__':
+# ---------------------------------------------------------
+# RUN
+# ---------------------------------------------------------
+if __name__ == "__main__":
     with user_client:
         user_client.loop.run_until_complete(main())
