@@ -29,6 +29,12 @@ user_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 bot_client = TelegramClient("bot", API_ID, API_HASH)
 
 # ---------------------------------------------------------
+# GLOBALS
+# ---------------------------------------------------------
+BOT_ID = None
+USER_ID = None
+
+# ---------------------------------------------------------
 # LOAD ARCHIVE.JSON
 # ---------------------------------------------------------
 def load_archive():
@@ -44,11 +50,9 @@ def load_archive():
 def extract_doi(text):
     if not text:
         return None
-
     dois = re.findall(DOI_PATTERN, text, re.IGNORECASE)
     if len(dois) != 1:
         return None
-
     return dois[0]
 
 # ---------------------------------------------------------
@@ -56,26 +60,20 @@ def extract_doi(text):
 # ---------------------------------------------------------
 async def find_pdf_in_archive(doi):
     archive = load_archive()
-
     if doi not in archive:
         return None
-
     entries = archive[doi]
-    if not entries or len(entries) == 0:
+    if not entries:
         return None
-
-    # Use the first entry
     entry = entries[0]
     group_id = int(entry["group_id"])
     message_id = int(entry["message_id"])
-
     try:
         msg = await user_client.get_messages(group_id, ids=message_id)
         if msg and msg.document:
             return msg
     except Exception as e:
         print(f"Error fetching archive message {message_id}: {e}")
-
     return None
 
 # ---------------------------------------------------------
@@ -83,39 +81,37 @@ async def find_pdf_in_archive(doi):
 # ---------------------------------------------------------
 @user_client.on(events.NewMessage(chats=SOURCE_GROUP_ID))
 async def handle_new_message(event):
+    # Ignore messages sent by the bot or user client
+    if event.sender_id in (BOT_ID, USER_ID):
+        return
+
     text = event.raw_text
     print("\n------------------------------------------------------")
     print("New message detected!")
     print("Text:", text)
 
     doi = extract_doi(text)
-    print("Extracted DOI:", doi)
-
     if not doi:
         print("No valid DOI found.")
         return
 
     pdf_msg = await find_pdf_in_archive(doi)
-
     if not pdf_msg:
-        print("No PDF found in archive for", doi)
+        print(f"No PDF found in archive for {doi}")
         return
 
-    print("PDF located! Downloading and sending as reply...")
+    print("PDF located! Sending as reply using media copy...")
 
     try:
-        # Download the PDF from the user account into memory
-        file_bytes = await pdf_msg.download_media(file=bytes)
-
-        # Send it via bot as a reply
-        await bot_client.send_file(
+        # Forward/copy the PDF to the same group as a reply (server-side copy)
+        await bot_client.forward_messages(
             entity=SOURCE_GROUP_ID,
-            file=file_bytes,
-            caption=pdf_msg.text or "",
-            reply_to=event.message.id,
-            parse_mode="html"
+            messages=pdf_msg,
+            from_peer=pdf_msg.sender_id,
+            as_copy=True,             # server-side copy
+            reply_to=event.message.id # true reply
         )
-        print("PDF sent successfully as a reply!")
+        print("PDF sent successfully as a reply via media copy!")
     except Exception as e:
         print("Error sending PDF:", e)
 
@@ -123,15 +119,18 @@ async def handle_new_message(event):
 # MAIN
 # ---------------------------------------------------------
 async def main():
+    global BOT_ID, USER_ID
     print("Starting user client...")
     await user_client.start()
 
     print("Starting bot client...")
     await bot_client.start(bot_token=BOT_TOKEN)
 
-    print("Both clients active!")
-    print(f"Monitoring source group: {SOURCE_GROUP_ID}")
+    # Store IDs once to prevent infinite loops
+    BOT_ID = (await bot_client.get_me()).id
+    USER_ID = (await user_client.get_me()).id
 
+    print(f"Monitoring source group: {SOURCE_GROUP_ID}")
     await user_client.run_until_disconnected()
 
 # ---------------------------------------------------------
