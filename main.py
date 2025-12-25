@@ -70,8 +70,10 @@ async def set_reaction(context, chat_id, message_id, emoji=None):
             "setMessageReaction",
             data={"chat_id": chat_id, "message_id": message_id, "reaction": reaction}
         )
+        return True
     except Exception as e:
         log.warning(f"⚠️ Could not set reaction: {e}")
+        return False
 
 async def is_admin(context, chat_id, user_id):
     try:
@@ -80,6 +82,22 @@ async def is_admin(context, chat_id, user_id):
     except Exception as e:
         log.warning(f"⚠️ Admin check failed: {e}")
         return False
+
+async def message_exists(context, chat_id, message_id):
+    """Check if a message still exists by trying to get it"""
+    try:
+        await context.bot.forward_message(
+            chat_id=chat_id,
+            from_chat_id=chat_id,
+            message_id=message_id
+        )
+        return True
+    except BadRequest as e:
+        if "message to forward not found" in str(e).lower() or "message not found" in str(e).lower():
+            return False
+        return True
+    except Exception:
+        return True
 
 def cache_message(chat_id, message_id, data):
     """Cache message data for tracking"""
@@ -113,10 +131,14 @@ async def pdf_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     parent_text = (message.reply_to_message.text or "").strip()
     dois = DOI_REGEX.findall(parent_text)
-    if len(dois) != 1:
+    
+    # Only process if there's exactly ONE unique DOI (duplicates are fine)
+    unique_dois = list(dict.fromkeys([d.lower() for d in dois]))
+    if len(unique_dois) != 1:
+        log.info(f"⚠️ Skipping PDF - found {len(unique_dois)} unique DOIs (need exactly 1)")
         return
     
-    doi = dois[0]
+    doi = unique_dois[0]
     log.info(f"📌 DOI detected: {doi} — forwarding PDF...")
     
     # Cache the original message
@@ -181,16 +203,20 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
     dois = DOI_REGEX.findall(text)
     unique_dois = list(dict.fromkeys([d.lower() for d in dois]))
     
-    if not unique_dois:
+    # Only process if there's exactly ONE unique DOI (duplicates are OK)
+    if len(unique_dois) != 1:
+        if len(unique_dois) > 1:
+            log.info(f"⚠️ Skipping request - found {len(unique_dois)} unique DOIs (need exactly 1)")
         return
     
+    # Find if any of the unique DOIs is in the index
     doi, archive_message_id = next(
         ((d, DOI_INDEX[d]) for d in unique_dois if d in DOI_INDEX), 
         (None, None)
     )
     
     if doi is None:
-        log.info(f"❓ No matching DOI found in index for request: {unique_dois}")
+        log.info(f"❓ No matching DOI found in index for: {unique_dois[0]}")
         return
     
     original_message_id = message.message_id
@@ -202,14 +228,36 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "archive_message_id": archive_message_id
     })
     
-    # Set reaction
-    try:
-        await set_reaction(context, SOURCE_GROUP_ID, original_message_id, "👍")
-    except Exception as e:
-        log.warning(f"⚠️ Could not set reaction: {e}")
+    # Step 1: Set reaction immediately
+    reaction_success = await set_reaction(context, SOURCE_GROUP_ID, original_message_id, "👍")
     
+    if not reaction_success:
+        log.warning(f"⚠️ Could not set reaction for message {original_message_id} - message may be deleted")
+        return
+    
+    log.info(f"✅ Set reaction for DOI request: {doi}, waiting 10 seconds...")
+    
+    # Step 2: Wait 10 seconds
     await asyncio.sleep(10)
     
+    # Step 3: Check if message still exists by trying to get/react to it
+    try:
+        # Try to set the same reaction again - if message is deleted, this will fail
+        await context.bot._post(
+            "setMessageReaction",
+            data={"chat_id": SOURCE_GROUP_ID, "message_id": original_message_id, "reaction": [{"type": "emoji", "emoji": "👍"}]}
+        )
+        log.info(f"✅ Message {original_message_id} still exists after 10 seconds, sending PDF...")
+    except BadRequest as e:
+        if "message not found" in str(e).lower() or "message to react not found" in str(e).lower():
+            log.info(f"⚠️ Message {original_message_id} was deleted during wait period - not sending PDF")
+            return
+        log.warning(f"⚠️ Unexpected error checking message: {e}")
+    except Exception as e:
+        log.warning(f"⚠️ Error checking if message exists: {e}")
+        return
+    
+    # Step 4: Send the PDF (only if message still exists)
     try:
         sent_msg = await context.bot.copy_message(
             chat_id=SOURCE_GROUP_ID,
@@ -220,6 +268,11 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
         track_forwarded_message(original_message_id, SOURCE_GROUP_ID, sent_msg.message_id)
         log.info(f"✅ Sent PDF for DOI: {doi}")
+    except BadRequest as e:
+        if "reply message not found" in str(e).lower():
+            log.info(f"⚠️ Original message was deleted before PDF could be sent")
+        else:
+            log.error(f"❌ Error sending PDF for {doi}: {e}")
     except Exception as e:
         log.error(f"❌ Error sending PDF for {doi}: {e}")
 
@@ -270,9 +323,7 @@ async def handle_message_edited(update: Update, context: ContextTypes.DEFAULT_TY
     # Check if this is a DOI request message being edited
     cached = get_cached_message(message.chat_id, message.message_id)
     if cached and cached.get("type") == "doi_request":
-        log.info(f"📝 DOI request message edited - reprocessing")
-        # Reprocess the edited message
-        await handle_doi_request(update, context)
+        log.info(f"📝 DOI request message edited - Note: will not reprocess (to avoid spam)")
 
 # =============================================
 # RELOAD COMMAND (for admins)
@@ -342,7 +393,7 @@ async def startup():
     ptb_app.add_handler(MessageHandler(filters.Document.PDF, pdf_reply_handler))
     ptb_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_doi_request))
     
-    # Edit and deletion handlers
+    # Edit handler
     ptb_app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, handle_message_edited))
     
     await ptb_app.initialize()
