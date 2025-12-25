@@ -3,6 +3,7 @@ import re
 import logging
 import asyncio
 import pandas as pd
+from datetime import datetime
 from fastapi import FastAPI, Request
 from telegram import Update
 from telegram.ext import (
@@ -19,7 +20,7 @@ from telegram.error import BadRequest
 # CONFIGURATION
 # =============================================
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-RENDER_URL = os.environ["RENDER_URL"]  # https://your-render-service.onrender.com
+RENDER_URL = os.environ["RENDER_URL"]
 
 SOURCE_GROUP_IDS = [
     int(x.strip()) for x in os.environ["SOURCE_GROUP_IDS"].replace(",", " ").split() if x.strip()
@@ -35,6 +36,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s — %(levelname)s �
 log = logging.getLogger(__name__)
 
 DOI_REGEX = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+\b", re.IGNORECASE)
+
+# Track forwarded messages for deletion detection
+FORWARDED_MESSAGES = {}  # {original_msg_id: [list of forwarded message details]}
+MESSAGE_CACHE = {}  # {(chat_id, msg_id): message_data}
 
 # =============================================
 # LOAD DOI INDEX
@@ -60,10 +65,13 @@ DOI_INDEX = load_doi_index()
 # =============================================
 async def set_reaction(context, chat_id, message_id, emoji=None):
     reaction = [{"type": "emoji", "emoji": emoji}] if emoji else []
-    await context.bot._post(
-        "setMessageReaction",
-        data={"chat_id": chat_id, "message_id": message_id, "reaction": reaction}
-    )
+    try:
+        await context.bot._post(
+            "setMessageReaction",
+            data={"chat_id": chat_id, "message_id": message_id, "reaction": reaction}
+        )
+    except Exception as e:
+        log.warning(f"⚠️ Could not set reaction: {e}")
 
 async def is_admin(context, chat_id, user_id):
     try:
@@ -73,8 +81,29 @@ async def is_admin(context, chat_id, user_id):
         log.warning(f"⚠️ Admin check failed: {e}")
         return False
 
+def cache_message(chat_id, message_id, data):
+    """Cache message data for tracking"""
+    MESSAGE_CACHE[(chat_id, message_id)] = {
+        **data,
+        "timestamp": datetime.now()
+    }
+
+def get_cached_message(chat_id, message_id):
+    """Retrieve cached message data"""
+    return MESSAGE_CACHE.get((chat_id, message_id))
+
+def track_forwarded_message(original_msg_id, target_chat_id, target_msg_id):
+    """Track forwarded messages for deletion cascade"""
+    if original_msg_id not in FORWARDED_MESSAGES:
+        FORWARDED_MESSAGES[original_msg_id] = []
+    FORWARDED_MESSAGES[original_msg_id].append({
+        "chat_id": target_chat_id,
+        "message_id": target_msg_id,
+        "timestamp": datetime.now()
+    })
+
 # =============================================
-# YOUR HANDLERS (reuse)
+# MESSAGE HANDLERS
 # =============================================
 async def pdf_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
@@ -86,27 +115,43 @@ async def pdf_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     dois = DOI_REGEX.findall(parent_text)
     if len(dois) != 1:
         return
+    
     doi = dois[0]
     log.info(f"📌 DOI detected: {doi} — forwarding PDF...")
+    
+    # Cache the original message
+    cache_message(message.chat_id, message.message_id, {
+        "doi": doi,
+        "type": "pdf_reply",
+        "parent_message_id": message.reply_to_message.message_id
+    })
+    
+    forwarded_count = 0
     for chat_id in TARGET_GROUP_A:
         try:
-            await context.bot.send_document(
+            sent_msg = await context.bot.send_document(
                 chat_id=chat_id,
                 document=message.document.file_id,
                 caption=doi,
                 parse_mode=ParseMode.MARKDOWN
             )
+            track_forwarded_message(message.message_id, chat_id, sent_msg.message_id)
+            forwarded_count += 1
         except Exception as e:
             log.error(f"❌ Error sending to {chat_id}: {e}")
+    
+    log.info(f"✅ Forwarded PDF to {forwarded_count}/{len(TARGET_GROUP_A)} targets")
 
 async def handle_reaction_command(update: Update, context: ContextTypes.DEFAULT_TYPE, remove=False):
     message = update.message
     if not message or not message.reply_to_message:
         return
+    
     chat_id = message.chat.id
     if not await is_admin(context, chat_id, message.from_user.id):
         await context.bot.delete_message(chat_id=chat_id, message_id=message.message_id)
         return
+    
     emoji = None if remove else "👍"
     try:
         await asyncio.gather(
@@ -114,8 +159,9 @@ async def handle_reaction_command(update: Update, context: ContextTypes.DEFAULT_
             context.bot.delete_message(chat_id=chat_id, message_id=message.message_id),
             return_exceptions=True
         )
+        log.info(f"{'❌ Removed' if remove else '👍 Added'} reaction in chat {chat_id}")
     except Exception as e:
-        log.error(f"❌ Error: {e}")
+        log.error(f"❌ Error handling reaction command: {e}")
 
 async def handle_react_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await handle_reaction_command(update, context, remove=False)
@@ -127,32 +173,152 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
     message = update.message
     if not message or message.chat_id != SOURCE_GROUP_ID:
         return
+    
     text = message.text or ""
     if text.strip().lower() in ["/react", "/remove"]:
         return
+    
     dois = DOI_REGEX.findall(text)
     unique_dois = list(dict.fromkeys([d.lower() for d in dois]))
+    
     if not unique_dois:
         return
-    doi, archive_message_id = next(((d, DOI_INDEX[d]) for d in unique_dois if d in DOI_INDEX), (None, None))
+    
+    doi, archive_message_id = next(
+        ((d, DOI_INDEX[d]) for d in unique_dois if d in DOI_INDEX), 
+        (None, None)
+    )
+    
     if doi is None:
+        log.info(f"❓ No matching DOI found in index for request: {unique_dois}")
         return
+    
     original_message_id = message.message_id
+    
+    # Cache the request
+    cache_message(SOURCE_GROUP_ID, original_message_id, {
+        "doi": doi,
+        "type": "doi_request",
+        "archive_message_id": archive_message_id
+    })
+    
+    # Set reaction
     try:
         await set_reaction(context, SOURCE_GROUP_ID, original_message_id, "👍")
-    except:
-        pass
+    except Exception as e:
+        log.warning(f"⚠️ Could not set reaction: {e}")
+    
     await asyncio.sleep(10)
+    
     try:
-        await context.bot.copy_message(
+        sent_msg = await context.bot.copy_message(
             chat_id=SOURCE_GROUP_ID,
             from_chat_id=ARCHIVE_GROUP_ID,
             message_id=archive_message_id,
             reply_to_message_id=original_message_id,
             caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
         )
+        track_forwarded_message(original_message_id, SOURCE_GROUP_ID, sent_msg.message_id)
+        log.info(f"✅ Sent PDF for DOI: {doi}")
     except Exception as e:
         log.error(f"❌ Error sending PDF for {doi}: {e}")
+
+# =============================================
+# DELETION & EDIT DETECTION
+# =============================================
+async def handle_message_deleted(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle deleted messages and cascade deletion to forwarded copies"""
+    if not update.message or not update.message.delete_chat_member:
+        return
+    
+    deleted_msg_id = update.message.delete_chat_member.message_id
+    chat_id = update.effective_chat.id
+    
+    log.info(f"🗑️ Message deleted: {deleted_msg_id} in chat {chat_id}")
+    
+    # Check if this message has forwarded copies
+    if deleted_msg_id in FORWARDED_MESSAGES:
+        forwarded_copies = FORWARDED_MESSAGES[deleted_msg_id]
+        log.info(f"🗑️ Cascading deletion to {len(forwarded_copies)} forwarded copies")
+        
+        for copy in forwarded_copies:
+            try:
+                await context.bot.delete_message(
+                    chat_id=copy["chat_id"],
+                    message_id=copy["message_id"]
+                )
+                log.info(f"✅ Deleted forwarded message {copy['message_id']} in chat {copy['chat_id']}")
+            except Exception as e:
+                log.warning(f"⚠️ Could not delete forwarded message: {e}")
+        
+        # Clean up tracking
+        del FORWARDED_MESSAGES[deleted_msg_id]
+    
+    # Clean up message cache
+    cache_key = (chat_id, deleted_msg_id)
+    if cache_key in MESSAGE_CACHE:
+        del MESSAGE_CACHE[cache_key]
+
+async def handle_message_edited(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle edited messages"""
+    if not update.edited_message:
+        return
+    
+    message = update.edited_message
+    log.info(f"✏️ Message edited: {message.message_id} in chat {message.chat_id}")
+    
+    # Check if this is a DOI request message being edited
+    cached = get_cached_message(message.chat_id, message.message_id)
+    if cached and cached.get("type") == "doi_request":
+        log.info(f"📝 DOI request message edited - reprocessing")
+        # Reprocess the edited message
+        await handle_doi_request(update, context)
+
+# =============================================
+# RELOAD COMMAND (for admins)
+# =============================================
+async def handle_reload_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Reload the DOI index from Excel file"""
+    message = update.message
+    if not message:
+        return
+    
+    chat_id = message.chat.id
+    user_id = message.from_user.id
+    
+    # Check if user is admin
+    if not await is_admin(context, chat_id, user_id):
+        await message.reply_text("⛔ Only admins can reload the DOI index.")
+        return
+    
+    try:
+        global DOI_INDEX
+        DOI_INDEX = load_doi_index()
+        await message.reply_text(f"✅ DOI index reloaded successfully!\n📊 Loaded {len(DOI_INDEX)} DOIs")
+        log.info(f"🔄 DOI index reloaded by user {user_id}")
+    except Exception as e:
+        await message.reply_text(f"❌ Error reloading index: {str(e)}")
+        log.error(f"❌ Error reloading DOI index: {e}")
+
+# =============================================
+# STATS COMMAND
+# =============================================
+async def handle_stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show bot statistics"""
+    message = update.message
+    if not message:
+        return
+    
+    stats_text = f"""📊 **Bot Statistics**
+
+📚 DOIs in index: {len(DOI_INDEX)}
+📨 Cached messages: {len(MESSAGE_CACHE)}
+🔗 Tracked forwards: {len(FORWARDED_MESSAGES)}
+⏰ Uptime: Running
+
+✅ Status: Active"""
+    
+    await message.reply_text(stats_text, parse_mode=ParseMode.MARKDOWN)
 
 # =============================================
 # FASTAPI WEBHOOK SETUP
@@ -166,27 +332,57 @@ async def startup():
     global ptb_app
     ptb_app = ApplicationBuilder().token(BOT_TOKEN).build()
 
+    # Command handlers
     ptb_app.add_handler(CommandHandler("react", handle_react_command))
     ptb_app.add_handler(CommandHandler("remove", handle_remove_command))
+    ptb_app.add_handler(CommandHandler("reload", handle_reload_command))
+    ptb_app.add_handler(CommandHandler("stats", handle_stats_command))
+    
+    # Message handlers
     ptb_app.add_handler(MessageHandler(filters.Document.PDF, pdf_reply_handler))
-    ptb_app.add_handler(MessageHandler(filters.TEXT & ~filters.Regex(r"^/"), handle_doi_request))
-
+    ptb_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_doi_request))
+    
+    # Edit and deletion handlers
+    ptb_app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, handle_message_edited))
+    
     await ptb_app.initialize()
     await ptb_app.bot.set_webhook(RENDER_URL + WEBHOOK_PATH)
     await ptb_app.start()
-    log.info("🚀 Webhook bot started on Render")
+    log.info("🚀 Enhanced webhook bot started on Render")
+    log.info(f"📊 Loaded {len(DOI_INDEX)} DOIs from index")
 
 @app.on_event("shutdown")
 async def shutdown():
-    await ptb_app.stop()
-    await ptb_app.shutdown()
+    if ptb_app:
+        await ptb_app.stop()
+        await ptb_app.shutdown()
+    log.info("🛑 Bot shutdown complete")
 
 @app.post(WEBHOOK_PATH)
 async def telegram_webhook(request: Request):
-    update = Update.de_json(await request.json(), ptb_app.bot)
-    await ptb_app.process_update(update)
-    return {"ok": True}
+    try:
+        update = Update.de_json(await request.json(), ptb_app.bot)
+        await ptb_app.process_update(update)
+        return {"ok": True}
+    except Exception as e:
+        log.error(f"❌ Error processing webhook: {e}")
+        return {"ok": False, "error": str(e)}
 
 @app.get("/")
 async def root():
-    return {"status": "alive"}
+    return {
+        "status": "alive",
+        "bot": "DOI Manager Bot",
+        "dois_loaded": len(DOI_INDEX),
+        "cached_messages": len(MESSAGE_CACHE),
+        "tracked_forwards": len(FORWARDED_MESSAGES)
+    }
+
+@app.get("/health")
+async def health():
+    return {
+        "status": "healthy",
+        "timestamp": datetime.now().isoformat(),
+        "doi_index_size": len(DOI_INDEX),
+        "cache_size": len(MESSAGE_CACHE)
+    }
