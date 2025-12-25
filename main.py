@@ -249,10 +249,13 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
         log.info(f"✅ Message {original_message_id} still exists after 10 seconds, sending PDF...")
     except BadRequest as e:
-        if "message not found" in str(e).lower() or "message to react not found" in str(e).lower():
+        error_msg = str(e).lower()
+        if "message not found" in error_msg or "message to react not found" in error_msg or "message_id_invalid" in error_msg:
             log.info(f"⚠️ Message {original_message_id} was deleted during wait period - not sending PDF")
             return
         log.warning(f"⚠️ Unexpected error checking message: {e}")
+        # If we can't verify the message exists, don't send PDF to be safe
+        return
     except Exception as e:
         log.warning(f"⚠️ Error checking if message exists: {e}")
         return
