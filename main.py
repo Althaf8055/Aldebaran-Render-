@@ -243,6 +243,9 @@ async def nexus_worker(bot_app):
     """Process DOI requests sequentially by querying Nexus bot"""
     log.info("Nexus worker started")
     
+    # Try to start the bot once at initialization
+    nexus_initialized = False
+    
     while True:
         try:
             # Get next DOI request from queue
@@ -262,7 +265,7 @@ async def nexus_worker(bot_app):
             }
             
             try:
-                # FIX 1: Set initial reaction with 🔍
+                # Set initial reaction with 🔍
                 initial_reaction_success = await set_reaction(bot_app.bot, src_chat, src_msg_id, "🔍")
                 
                 if not initial_reaction_success:
@@ -272,10 +275,10 @@ async def nexus_worker(bot_app):
                 
                 log.info(f"✅ Set 🔍 reaction for Nexus DOI request: {doi}, waiting 10 seconds...")
                 
-                # FIX 1: Wait 10 seconds before processing
+                # Wait 10 seconds before processing
                 await asyncio.sleep(10)
                 
-                # FIX 1: Check if message still exists after 10 seconds
+                # Check if message still exists after 10 seconds
                 message_still_valid = await verify_message_still_valid(bot_app.bot, src_chat, src_msg_id, doi)
                 
                 if not message_still_valid:
@@ -285,17 +288,50 @@ async def nexus_worker(bot_app):
                 
                 log.info(f"✅ Message {src_msg_id} still exists after 10 seconds, proceeding with Nexus...")
                 
-                # Get Nexus bot entity
-                nexus_entity = await get_nexus_bot_entity()
-                if not nexus_entity:
-                    log.error("Nexus bot entity not available")
+                # Initialize bot if not done yet
+                if not nexus_initialized:
+                    try:
+                        log.info(f"Attempting to start Nexus bot: {NEXUS_BOT}")
+                        await tg.send_message(NEXUS_BOT, '/start')
+                        await asyncio.sleep(2)
+                        nexus_initialized = True
+                        log.info("✅ Nexus bot initialized with /start")
+                    except Exception as e:
+                        log.warning(f"⚠️ Could not send /start to Nexus bot: {e}")
+                        # Continue anyway, bot might already be started
+                
+                # Send DOI to Nexus bot (try multiple methods)
+                sent_msg = None
+                last_error = None
+                
+                # Method 1: Try with username directly
+                try:
+                    log.info(f"Attempting to send DOI to {NEXUS_BOT} (method 1: username)")
+                    sent_msg = await tg.send_message(NEXUS_BOT, doi)
+                    log.info(f"📤 Sent DOI to Nexus bot via username: {doi}")
+                except Exception as e:
+                    log.warning(f"⚠️ Method 1 failed: {e}")
+                    last_error = e
+                
+                # Method 2: Try with entity
+                if not sent_msg:
+                    try:
+                        nexus_entity = await get_nexus_bot_entity()
+                        if nexus_entity:
+                            log.info(f"Attempting to send DOI via entity (method 2), Entity ID: {nexus_entity.id}")
+                            sent_msg = await tg.send_message(nexus_entity, doi)
+                            log.info(f"📤 Sent DOI to Nexus bot via entity: {doi}")
+                        else:
+                            log.error("Nexus bot entity not available")
+                    except Exception as e:
+                        log.warning(f"⚠️ Method 2 failed: {e}")
+                        last_error = e
+                
+                if not sent_msg:
+                    log.error(f"❌ Failed to send DOI to Nexus bot after all attempts. Last error: {last_error}")
                     await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
                     nexus_doi_state.pop(doi, None)
                     continue
-                
-                # Send DOI to Nexus bot
-                sent_msg = await tg.send_message(nexus_entity, doi)
-                log.info(f"📤 Sent DOI to Nexus bot: {doi}")
                 
                 start_time = time.time()
                 pdf_found = False
@@ -304,7 +340,7 @@ async def nexus_worker(bot_app):
                 # Wait for response from Nexus bot
                 while time.time() - start_time < timeout:
                     messages = []
-                    async for msg in tg.iter_messages(nexus_entity, limit=10, min_id=sent_msg.id):
+                    async for msg in tg.iter_messages(NEXUS_BOT, limit=10, min_id=sent_msg.id):
                         messages.append(msg)
                     
                     for msg in reversed(messages):  # Process in chronological order
@@ -340,7 +376,7 @@ async def nexus_worker(bot_app):
                                     
                                     while time.time() - pdf_wait_start < pdf_timeout:
                                         # Check for new messages (PDF)
-                                        async for pdf_msg in tg.iter_messages(nexus_entity, limit=10):
+                                        async for pdf_msg in tg.iter_messages(NEXUS_BOT, limit=10):
                                             # Look for document (PDF)
                                             if pdf_msg.document and pdf_msg.id > msg.id:
                                                 log.info(f"✅ PDF received for DOI {doi}, forwarding to connector group")
@@ -386,7 +422,7 @@ async def nexus_worker(bot_app):
                 await nexus_queue.put(request)
             
             except Exception as e:
-                log.error(f"❌ Error processing DOI {doi} via Nexus: {e}")
+                log.error(f"❌ Error processing DOI {doi} via Nexus: {e}", exc_info=True)
                 await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
                 nexus_doi_state.pop(doi, None)
             
@@ -396,7 +432,7 @@ async def nexus_worker(bot_app):
                 nexus_queue.task_done()
         
         except Exception as e:
-            log.error(f"❌ Unexpected error in nexus worker: {e}")
+            log.error(f"❌ Unexpected error in nexus worker: {e}", exc_info=True)
             await asyncio.sleep(5)
 
 async def cleanup_old_nexus_state():
