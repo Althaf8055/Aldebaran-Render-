@@ -602,6 +602,7 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     
     log.info(f"📄 Document received in connector group - Caption: {msg.caption}")
+    log.info(f"📄 Document details - file_id: {msg.document.file_id}, mime_type: {msg.document.mime_type}")
     
     # Check caption for DOI
     caption = msg.caption or ""
@@ -611,9 +612,11 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.info(f"⚠️ No valid DOI found in caption: {caption}")
         return
     
+    log.info(f"✅ Extracted DOI from caption: {doi}")
+    
     if doi not in nexus_doi_state:
         log.info(f"⚠️ No matching DOI state found for: {doi}")
-        log.info(f"Available DOIs in state: {list(nexus_doi_state.keys())}")
+        log.info(f"📊 Available DOIs in state: {list(nexus_doi_state.keys())}")
         return
     
     state = nexus_doi_state[doi]
@@ -623,8 +626,33 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     log.info(f"✅ Found state for DOI {doi} - src_chat: {src_chat}, src_msg_id: {src_msg_id}")
     
     try:
-        # Try to send the PDF as a reply
-        log.info(f"📤 Attempting to send PDF to chat {src_chat} as reply to message {src_msg_id}")
+        # Verify message still exists using Telethon
+        log.info(f"🔍 Verifying message {src_msg_id} still exists in chat {src_chat}")
+        
+        try:
+            # Use Telethon to verify the message exists
+            msg_check = await tg.get_messages(src_chat, ids=src_msg_id)
+            if not msg_check:
+                log.info(f"⚠️ Message {src_msg_id} no longer exists")
+                nexus_doi_state.pop(doi, None)
+                return
+            
+            # Verify DOI hasn't changed
+            current_doi = valid_doi_message(msg_check.text)
+            if current_doi != doi:
+                log.info(f"⚠️ Message {src_msg_id} DOI changed from {doi} to {current_doi}")
+                nexus_doi_state.pop(doi, None)
+                return
+            
+            log.info(f"✅ Message {src_msg_id} verified successfully")
+            
+        except Exception as verify_error:
+            log.error(f"❌ Error verifying message: {verify_error}")
+            nexus_doi_state.pop(doi, None)
+            return
+        
+        # Send PDF to source group as reply
+        log.info(f"📤 Sending PDF to chat {src_chat} as reply to message {src_msg_id}")
         
         sent_msg = await context.bot.send_document(
             chat_id=src_chat,
@@ -636,12 +664,15 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.info(f"✅ PDF successfully sent to source group {src_chat} - message_id: {sent_msg.message_id}")
         
         # Update reaction to thumbs up (success)
-        await set_reaction(context.bot, src_chat, src_msg_id, "👍")
-        log.info(f"✅ Set 👍 reaction for message {src_msg_id}")
+        reaction_result = await set_reaction(context.bot, src_chat, src_msg_id, "👍")
+        if reaction_result:
+            log.info(f"✅ Set 👍 reaction for message {src_msg_id}")
+        else:
+            log.info(f"⚠️ Could not set 👍 reaction (group may not support reactions)")
         
         track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
         
-        log.info(f"✅ Complete: PDF sent for DOI {doi} via Nexus with thumbs up reaction")
+        log.info(f"✅ Complete: PDF sent for DOI {doi} via Nexus")
         
         # Clean up state
         nexus_doi_state.pop(doi, None)
@@ -649,6 +680,7 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except BadRequest as e:
         error_msg = str(e).lower()
         log.error(f"❌ BadRequest error forwarding PDF: {e}")
+        log.error(f"❌ Error details - src_chat: {src_chat}, src_msg_id: {src_msg_id}, file_id: {msg.document.file_id}")
         
         if "reply message not found" in error_msg or "message to reply not found" in error_msg:
             log.info(f"⚠️ Original message {src_msg_id} was deleted before PDF could be sent")
@@ -670,7 +702,8 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     except Exception as e:
         log.error(f"❌ Unexpected error forwarding PDF to source group: {e}", exc_info=True)
-        log.error(f"Error type: {type(e).__name__}")
+        log.error(f"❌ Error type: {type(e).__name__}")
+        log.error(f"❌ Error details - src_chat: {src_chat}, src_msg_id: {src_msg_id}, doi: {doi}")
         
         # Try to set error reaction
         try:
@@ -809,22 +842,54 @@ async def startup():
 
     # Initialize Telegram Bot
     ptb_app = ApplicationBuilder().token(BOT_TOKEN).build()
-    bot_application = ptb_app  # Store global reference
+    bot_application = ptb_app
 
-    # Command handlers
+    # Initialize Telethon FIRST (before adding handlers)
+    if API_ID and API_HASH and TELETHON_SESSION and NEXUS_BOT and CONNECTOR_GROUP:
+        try:
+            tg = TelegramClient(
+                StringSession(TELETHON_SESSION),
+                API_ID,
+                API_HASH
+            )
+            await tg.start()
+            log.info("✅ Telethon client started")
+
+            # Resolve Nexus bot entity
+            nexus_entity = await get_nexus_bot_entity()
+            if not nexus_entity:
+                log.error("❌ Failed to resolve Nexus bot entity")
+                tg = None
+            else:
+                log.info(f"✅ Nexus bot entity resolved: ID={nexus_entity.id}")
+                
+                # Start worker tasks
+                asyncio.create_task(nexus_worker(ptb_app))
+                asyncio.create_task(cleanup_old_nexus_state())
+                log.info("✅ Nexus worker and cleanup tasks started")
+
+        except Exception as e:
+            log.error(f"❌ Telethon initialization failed: {e}", exc_info=True)
+            tg = None
+    else:
+        log.info("⚠️ Nexus fallback not configured")
+        tg = None
+
+    # Now add handlers (after tg is initialized)
     ptb_app.add_handler(CommandHandler("react", handle_react_command))
     ptb_app.add_handler(CommandHandler("remove", handle_remove_command))
     ptb_app.add_handler(CommandHandler("reload", handle_reload_command))
     ptb_app.add_handler(CommandHandler("stats", handle_stats_command))
 
-    # Connector group handler (must be before general handlers)
-    if CONNECTOR_GROUP:
+    # Connector group handler
+    if CONNECTOR_GROUP and tg:  # Only add if tg is available
         ptb_app.add_handler(
             MessageHandler(
                 filters.Document.ALL & filters.Chat(CONNECTOR_GROUP),
                 connector_handler
             )
         )
+        log.info(f"✅ Connector handler registered for group {CONNECTOR_GROUP}")
 
     # PDF reply handler
     ptb_app.add_handler(
