@@ -815,4 +815,6 @@ async def shutdown():
         await ptb_app.shutdown()
     if tg:
         await tg.disconnect()
-    log.info("👋 Bot stopped") Nexus fallback: {nexus_status}")
+
+    log.info(f"👋 Bot stopped | Nexus fallback: {nexus_status}")
+)
