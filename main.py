@@ -598,8 +598,10 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle PDF documents in connector group and forward to source groups"""
     msg = update.message
-    # Basic validation: ensure it's the right group and has a document
-    if not msg or not msg.document or msg.chat_id != CONNECTOR_GROUP:
+    # Log entry to verify handler is actually triggering
+    log.info(f"⚡ Connector handler triggered! Chat ID: {msg.chat_id} | Doc: {bool(msg.document)}")
+
+    if not msg or not msg.document:
         return
     
     # Check caption for DOI
@@ -607,67 +609,56 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doi = valid_doi_message(caption)
     
     if not doi:
+        log.info(f"⚠️ PDF received but no DOI found in caption: '{caption}'")
         return
     
     # Check if we have state for this DOI
     if doi not in nexus_doi_state:
-        log.info(f"⚠️ No matching DOI state found for: {doi}")
+        log.info(f"⚠️ DOI {doi} received, but no matching state found in queue. (Race condition or restart?)")
         return
     
     state = nexus_doi_state[doi]
     src_chat = state['src_chat']
     src_msg_id = state['src_msg_id']
     
-    try:
-        # Check if Telethon is active before trying to use it
-        if tg and tg.is_connected():
-            try:
-                # Verify message still exists using Telethon
-                msg_check = await tg.get_messages(src_chat, ids=src_msg_id)
-                if not msg_check:
-                    log.info(f"⚠️ Message {src_msg_id} no longer exists")
-                    nexus_doi_state.pop(doi, None)
-                    return
-            except Exception as e:
-                log.warning(f"⚠️ Could not verify message via Telethon (proceeding anyway): {e}")
-        
-        # Send PDF to source group using Bot API
-        log.info(f"📤 Sending PDF to chat {src_chat} as reply to message {src_msg_id}")
-        
-        sent_msg = await context.bot.send_document(
-            chat_id=src_chat,
-            document=msg.document.file_id,
-            caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین.",
-            reply_to_message_id=src_msg_id
-        )
-        
-        # Update reaction to thumbs up
-        await set_reaction(context.bot, src_chat, src_msg_id, "👍")
-        
-        # Track for deletion logic
-        track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
-        
-        log.info(f"✅ Complete: PDF sent for DOI {doi}")
-        
-        # Clean up state
-        nexus_doi_state.pop(doi, None)
+    log.info(f"✅ Processing DOI match: {doi} -> Target: {src_chat}")
 
-    except BadRequest as e:
-        log.error(f"❌ BadRequest forwarding PDF: {e}")
-        # If reply fails, try sending without reply
-        if "reply message not found" in str(e).lower():
-            try:
-                await context.bot.send_document(
+    try:
+        # 1. Send PDF to source group
+        try:
+            sent_msg = await context.bot.send_document(
+                chat_id=src_chat,
+                document=msg.document.file_id,
+                caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین.",
+                reply_to_message_id=src_msg_id
+            )
+        except BadRequest as e:
+            # Fallback: If original message was deleted, send without reply
+            if "reply message not found" in str(e).lower():
+                log.warning(f"⚠️ Original message {src_msg_id} deleted. Sending PDF without reply.")
+                sent_msg = await context.bot.send_document(
                     chat_id=src_chat,
                     document=msg.document.file_id,
                     caption=f"DOI: {doi}\n\nاگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
                 )
-            except Exception:
-                pass
-        nexus_doi_state.pop(doi, None)
-    
+            else:
+                raise e
+
+        # 2. Set Success Reaction
+        await set_reaction(context.bot, src_chat, src_msg_id, "👍")
+        
+        # 3. Track for auto-deletion
+        track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
+        
+        log.info(f"✅ Successfully forwarded PDF for {doi} to {src_chat}")
+
     except Exception as e:
-        log.error(f"❌ Error in connector_handler: {e}")
+        log.error(f"❌ Error in connector_handler forwarding: {e}", exc_info=True)
+        # Try to notify via reaction
+        await set_reaction(context.bot, src_chat, src_msg_id, "❌")
+    
+    finally:
+        # Always clean up state to prevent memory leaks
         nexus_doi_state.pop(doi, None)
 
 # =============================================
@@ -797,19 +788,14 @@ async def health_check():
 async def startup():
     global ptb_app, tg, bot_application
 
+    log.info("🚀 Starting up...")
+
     # 1. Initialize Telegram Bot (PTB)
     ptb_app = ApplicationBuilder().token(BOT_TOKEN).build()
     bot_application = ptb_app
 
-    # 2. Register PTB Handlers (DO THIS BEFORE STARTING)
-    
-    # Command Handlers
-    ptb_app.add_handler(CommandHandler("react", handle_react_command))
-    ptb_app.add_handler(CommandHandler("remove", handle_remove_command))
-    ptb_app.add_handler(CommandHandler("reload", handle_reload_command))
-    ptb_app.add_handler(CommandHandler("stats", handle_stats_command))
-
-    # Connector Group Handler - REGISTER UNCONDITIONALLY if Group ID exists
+    # 2. Register PTB Handlers
+    # Register Connector Handler UNCONDITIONALLY if Group ID exists
     if CONNECTOR_GROUP:
         ptb_app.add_handler(
             MessageHandler(
@@ -817,17 +803,17 @@ async def startup():
                 connector_handler
             )
         )
-        log.info(f"✅ Connector handler registered for group {CONNECTOR_GROUP}")
+        log.info(f"✅ Connector handler registered for Group ID: {CONNECTOR_GROUP}")
     else:
-        log.warning("⚠️ CONNECTOR_GROUP not set, handler not registered")
+        log.error("❌ CONNECTOR_GROUP ID is missing! Handler not registered.")
 
-    # PDF Reply Handler
+    # Register other handlers
+    ptb_app.add_handler(CommandHandler("react", handle_react_command))
+    ptb_app.add_handler(CommandHandler("remove", handle_remove_command))
+    ptb_app.add_handler(CommandHandler("reload", handle_reload_command))
+    ptb_app.add_handler(CommandHandler("stats", handle_stats_command))
     ptb_app.add_handler(MessageHandler(filters.Document.PDF & filters.REPLY, pdf_reply_handler))
-
-    # DOI Request Handler
     ptb_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Chat(SOURCE_GROUP_ID), handle_doi_request))
-
-    # Edit Handler
     ptb_app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, handle_message_edited))
 
     # 3. Initialize Telethon (Nexus Fallback)
@@ -841,32 +827,26 @@ async def startup():
             nexus_entity = await get_nexus_bot_entity()
             if not nexus_entity:
                 log.error("❌ Failed to resolve Nexus bot entity - Fallback disabled")
-                # We don't set tg to None here, we keep it alive for checking messages, 
-                # but worker won't function without entity
             else:
                 log.info(f"✅ Nexus bot entity resolved: ID={nexus_entity.id}")
-                # Start worker tasks
                 asyncio.create_task(nexus_worker(ptb_app))
                 asyncio.create_task(cleanup_old_nexus_state())
-                log.info("✅ Nexus worker and cleanup tasks started")
+                log.info("✅ Nexus worker started")
         except Exception as e:
             log.error(f"❌ Telethon initialization failed: {e}")
             tg = None
     else:
-        log.info("⚠️ Nexus fallback variables missing - Mode: Archive Only")
+        log.warning("⚠️ Nexus fallback variables missing - Mode: Archive Only")
         tg = None
 
-    # 4. Start PTB and Webhook
+    # 4. Start Webhook
     await ptb_app.initialize()
-    
     webhook_url = f"{RENDER_URL}{WEBHOOK_PATH}"
-    log.info(f"Setting webhook to: {webhook_url}")
+    log.info(f"🌐 Setting webhook to: {webhook_url}")
     await ptb_app.bot.set_webhook(webhook_url)
-    
     await ptb_app.start()
 
-    log.info("🚀 Bot startup complete")
-
+    log.info("✅ Bot startup sequence complete")
 
 @app.on_event("shutdown")
 async def shutdown():
