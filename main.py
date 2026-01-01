@@ -18,6 +18,8 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
+from telethon.sessions import StringSession
+
 
 # =============================================
 # CONFIGURATION
@@ -38,6 +40,7 @@ EXCEL_FILE = os.environ["EXCEL_FILE"]
 # Telethon configuration for Nexus bot fallback
 API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
+TELETHON_SESSION = os.environ.get("TELETHON_SESSION", "")
 CONNECTOR_GROUP = int(os.environ.get("CONNECTOR_GROUP", "0"))
 NEXUS_BOT = os.environ.get("NEXUS_BOT", "")
 
@@ -775,23 +778,29 @@ async def startup():
     await ptb_app.start()
     
     # Initialize Telethon if credentials provided
-    if API_ID and API_HASH and NEXUS_BOT and CONNECTOR_GROUP:
+    if API_ID and API_HASH and TELETHON_SESSION and NEXUS_BOT and CONNECTOR_GROUP:
         try:
-            tg = TelegramClient("user_session", API_ID, API_HASH)
+            tg = TelegramClient(
+                StringSession(TELETHON_SESSION),
+                API_ID,
+                API_HASH
+            )
             await tg.start()
-            log.info("✅ Telethon client started")
-            
+            log.info("✅ Telethon client started (session string)")
+    
             # Resolve Nexus bot entity
-            try:
-                await get_nexus_bot_entity()
-                log.info("✅ Nexus bot entity resolved")
-            except Exception as e:
-                log.error(f"⚠️ Failed to resolve Nexus bot: {e}")
-            
-            # Start Nexus worker and cleanup tasks
+            await get_nexus_bot_entity()
+    
             asyncio.create_task(nexus_worker(ptb_app))
             asyncio.create_task(cleanup_old_nexus_state())
-            log.info("✅ Nexus worker and cleanup tasks started")
+    
+        except Exception as e:
+            log.warning(f"⚠️ Telethon init failed: {e}")
+            tg = None
+    else:
+        log.info("⚠️ Nexus fallback not configured")
+        tg = None
+
             
         except Exception as e:
             log.warning(f"⚠️ Telethon initialization failed: {e}")
