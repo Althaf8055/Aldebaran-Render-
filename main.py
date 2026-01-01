@@ -724,4 +724,56 @@ async def startup():
     
     # Message handlers
     ptb_app.add_handler(MessageHandler(filters.Document.PDF, pdf_reply_handler))
-    ptb_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_doi_request
+    ptb_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_doi_request))
+    
+    # Connector group handler for Nexus PDFs
+    ptb_app.add_handler(MessageHandler(
+        filters.Document.ALL & filters.Chat(CONNECTOR_GROUP) if CONNECTOR_GROUP else filters.Document.ALL & filters.Regex(r'^),
+        connector_handler
+    ))
+    
+    # Edit handler
+    ptb_app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, handle_message_edited))
+    
+    await ptb_app.initialize()
+    await ptb_app.bot.set_webhook(RENDER_URL + WEBHOOK_PATH)
+    await ptb_app.start()
+    
+    # Initialize Telethon if credentials provided
+    if API_ID and API_HASH and NEXUS_BOT and CONNECTOR_GROUP:
+        try:
+            tg = TelegramClient("user_session", API_ID, API_HASH)
+            await tg.start()
+            log.info("✅ Telethon client started")
+            
+            # Resolve Nexus bot entity
+            try:
+                await get_nexus_bot_entity()
+                log.info("✅ Nexus bot entity resolved")
+            except Exception as e:
+                log.error(f"⚠️ Failed to resolve Nexus bot: {e}")
+            
+            # Start Nexus worker and cleanup tasks
+            asyncio.create_task(nexus_worker(ptb_app))
+            asyncio.create_task(cleanup_old_nexus_state())
+            log.info("✅ Nexus worker and cleanup tasks started")
+            
+            # Listen to source groups for forwarding
+            @tg.on(events.NewMessage(chats=SOURCE_GROUP_IDS))
+            async def source_listener(event):
+                """Listen for DOI messages in source groups (for auto-forwarding)"""
+                # This is kept for potential future use
+                pass
+            
+        except Exception as e:
+            log.warning(f"⚠️ Telethon initialization failed: {e}")
+            log.info("Bot will work in archive-only mode without Nexus fallback")
+            tg = None
+    else:
+        log.info("⚠️ Nexus fallback not configured (missing API_ID, API_HASH, NEXUS_BOT, or CONNECTOR_GROUP)")
+        log.info("Bot will work in archive-only mode")
+    
+    log.info("🚀 Enhanced webhook bot started on Render")
+    log.info(f"📊 Loaded {len(DOI_INDEX)} DOIs from index")
+    nexus_status = "✅ Enabled" if tg and NEXUS_BOT else "❌ Disabled"
+    log.info(f"🔍 Nexus fallback: {nexus_status}")
