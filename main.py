@@ -733,51 +733,59 @@ async def health_check():
 @app.on_event("startup")
 async def startup():
     global ptb_app, tg
-    
+
     # Initialize Telegram Bot
     ptb_app = ApplicationBuilder().token(BOT_TOKEN).build()
 
-    # Command handlers (these should be first)
+    # Command handlers
     ptb_app.add_handler(CommandHandler("react", handle_react_command))
     ptb_app.add_handler(CommandHandler("remove", handle_remove_command))
     ptb_app.add_handler(CommandHandler("reload", handle_reload_command))
     ptb_app.add_handler(CommandHandler("stats", handle_stats_command))
-    
-    # Connector group handler for Nexus PDFs - MUST BE BEFORE general document handler
+
+    # Connector group handler (must be before general handlers)
     if CONNECTOR_GROUP:
-        ptb_app.add_handler(MessageHandler(
-            filters.Document.ALL & filters.Chat(CONNECTOR_GROUP),
-            connector_handler
-        ))
-    
-    # PDF reply handler - specific groups
-    ptb_app.add_handler(MessageHandler(
-        filters.Document.PDF & filters.REPLY,
-        pdf_reply_handler
-    ))
-    
-    # DOI request handler - only in DOI request group
-    ptb_app.add_handler(MessageHandler(
-        filters.TEXT & ~filters.COMMAND & filters.Chat(SOURCE_GROUP_ID),
-        handle_doi_request
-    ))
-    
+        ptb_app.add_handler(
+            MessageHandler(
+                filters.Document.ALL & filters.Chat(CONNECTOR_GROUP),
+                connector_handler
+            )
+        )
+
+    # PDF reply handler
+    ptb_app.add_handler(
+        MessageHandler(
+            filters.Document.PDF & filters.REPLY,
+            pdf_reply_handler
+        )
+    )
+
+    # DOI request handler
+    ptb_app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND & filters.Chat(SOURCE_GROUP_ID),
+            handle_doi_request
+        )
+    )
+
     # Edit handler
-    ptb_app.add_handler(MessageHandler(
-        filters.UpdateType.EDITED_MESSAGE,
-        handle_message_edited
-    ))
-    
+    ptb_app.add_handler(
+        MessageHandler(
+            filters.UpdateType.EDITED_MESSAGE,
+            handle_message_edited
+        )
+    )
+
     await ptb_app.initialize()
-    
-    # Set webhook with proper URL
+
+    # Set webhook
     webhook_url = f"{RENDER_URL}{WEBHOOK_PATH}"
     log.info(f"Setting webhook to: {webhook_url}")
     await ptb_app.bot.set_webhook(webhook_url)
-    
+
     await ptb_app.start()
-    
-    # Initialize Telethon if credentials provided
+
+    # Initialize Telethon (Render-safe session string)
     if API_ID and API_HASH and TELETHON_SESSION and NEXUS_BOT and CONNECTOR_GROUP:
         try:
             tg = TelegramClient(
@@ -787,34 +795,28 @@ async def startup():
             )
             await tg.start()
             log.info("✅ Telethon client started (session string)")
-    
+
             # Resolve Nexus bot entity
             await get_nexus_bot_entity()
-    
+            log.info("✅ Nexus bot entity resolved")
+
             asyncio.create_task(nexus_worker(ptb_app))
             asyncio.create_task(cleanup_old_nexus_state())
-    
-        except Exception as e:
-            log.warning(f"⚠️ Telethon init failed: {e}")
-            tg = None
-    else:
-        log.info("⚠️ Nexus fallback not configured")
-        tg = None
+            log.info("✅ Nexus worker and cleanup tasks started")
 
-            
         except Exception as e:
             log.warning(f"⚠️ Telethon initialization failed: {e}")
             log.info("Bot will work in archive-only mode without Nexus fallback")
             tg = None
     else:
-        log.info("⚠️ Nexus fallback not configured (missing API_ID, API_HASH, NEXUS_BOT, or CONNECTOR_GROUP)")
-        log.info("Bot will work in archive-only mode")
+        log.info("⚠️ Nexus fallback not configured (missing API_ID, API_HASH, TELETHON_SESSION, NEXUS_BOT, or CONNECTOR_GROUP)")
         tg = None
-    
+
     log.info("🚀 Enhanced webhook bot started on Render")
     log.info(f"📊 Loaded {len(DOI_INDEX)} DOIs from index")
     nexus_status = "✅ Enabled" if tg and NEXUS_BOT else "❌ Disabled"
     log.info(f"🔍 Nexus fallback: {nexus_status}")
+
 
 @app.on_event("shutdown")
 async def shutdown():
