@@ -598,6 +598,12 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle PDF documents in connector group and forward to source groups"""
     msg = update.message
+    # Debug logging
+    log.info(f"🔍 DEBUG: connector_handler triggered")
+    log.info(f"🔍 DEBUG: Message: {msg}")
+    log.info(f"🔍 DEBUG: Has document: {msg and msg.document}")
+    log.info(f"🔍 DEBUG: Chat ID: {msg.chat.id if msg else 'No message'}")
+    log.info(f"🔍 DEBUG: CONNECTOR_GROUP: {CONNECTOR_GROUP}")
     if not msg or not msg.document or msg.chat.id != CONNECTOR_GROUP:
         return
     
@@ -651,59 +657,73 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             nexus_doi_state.pop(doi, None)
             return
         
+        # CRITICAL: Set reaction BEFORE sending PDF to indicate processing
+        log.info(f"⏳ Setting processing reaction on message {src_msg_id}")
+        processing_reaction = await set_reaction(context.bot, src_chat, src_msg_id, "⏳")
+        if not processing_reaction:
+            log.warning(f"⚠️ Could not set processing reaction (might be deleted)")
+        
+        # Wait a moment before sending PDF
+        await asyncio.sleep(1)
+        
         # Send PDF to source group as reply
         log.info(f"📤 Sending PDF to chat {src_chat} as reply to message {src_msg_id}")
         
-        sent_msg = await context.bot.send_document(
-            chat_id=src_chat,
-            document=msg.document.file_id,
-            caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین.",
-            reply_to_message_id=src_msg_id
-        )
-        
-        log.info(f"✅ PDF successfully sent to source group {src_chat} - message_id: {sent_msg.message_id}")
-        
-        # Update reaction to thumbs up (success)
-        reaction_result = await set_reaction(context.bot, src_chat, src_msg_id, "👍")
-        if reaction_result:
-            log.info(f"✅ Set 👍 reaction for message {src_msg_id}")
-        else:
-            log.info(f"⚠️ Could not set 👍 reaction (group may not support reactions)")
-        
-        track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
-        
-        log.info(f"✅ Complete: PDF sent for DOI {doi} via Nexus")
+        try:
+            sent_msg = await context.bot.send_document(
+                chat_id=src_chat,
+                document=msg.document.file_id,
+                caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین.",
+                reply_to_message_id=src_msg_id
+            )
+            
+            log.info(f"✅ PDF successfully sent to source group {src_chat} - message_id: {sent_msg.message_id}")
+            
+            # Update reaction to thumbs up (success)
+            log.info(f"✅ Setting success reaction on message {src_msg_id}")
+            reaction_result = await set_reaction(context.bot, src_chat, src_msg_id, "👍")
+            if reaction_result:
+                log.info(f"✅ Set 👍 reaction for message {src_msg_id}")
+            else:
+                log.info(f"⚠️ Could not set 👍 reaction (group may not support reactions)")
+            
+            track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
+            
+            log.info(f"✅ Complete: PDF sent for DOI {doi} via Nexus")
+            
+        except BadRequest as e:
+            error_msg = str(e).lower()
+            log.error(f"❌ BadRequest error sending PDF: {e}")
+            
+            # Remove processing reaction and set error reaction
+            await set_reaction(context.bot, src_chat, src_msg_id, "❌")
+            
+            if "reply message not found" in error_msg or "message to reply not found" in error_msg:
+                log.info(f"⚠️ Original message {src_msg_id} was deleted before PDF could be sent")
+                # Try sending without reply
+                try:
+                    log.info(f"🔄 Attempting to send without reply...")
+                    sent_msg = await context.bot.send_document(
+                        chat_id=src_chat,
+                        document=msg.document.file_id,
+                        caption=f"DOI: {doi}\n\nاگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
+                    )
+                    log.info(f"✅ PDF sent without reply - message_id: {sent_msg.message_id}")
+                    
+                    # Set success reaction even though no reply
+                    await set_reaction(context.bot, src_chat, src_msg_id, "👍")
+                except Exception as retry_error:
+                    log.error(f"❌ Failed to send even without reply: {retry_error}")
+                    await set_reaction(context.bot, src_chat, src_msg_id, "❌")
+            else:
+                log.error(f"❌ Other BadRequest error: {error_msg}")
         
         # Clean up state
         nexus_doi_state.pop(doi, None)
     
-    except BadRequest as e:
-        error_msg = str(e).lower()
-        log.error(f"❌ BadRequest error forwarding PDF: {e}")
-        log.error(f"❌ Error details - src_chat: {src_chat}, src_msg_id: {src_msg_id}, file_id: {msg.document.file_id}")
-        
-        if "reply message not found" in error_msg or "message to reply not found" in error_msg:
-            log.info(f"⚠️ Original message {src_msg_id} was deleted before PDF could be sent")
-            # Try sending without reply
-            try:
-                log.info(f"🔄 Attempting to send without reply...")
-                sent_msg = await context.bot.send_document(
-                    chat_id=src_chat,
-                    document=msg.document.file_id,
-                    caption=f"DOI: {doi}\n\nاگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
-                )
-                log.info(f"✅ PDF sent without reply - message_id: {sent_msg.message_id}")
-            except Exception as retry_error:
-                log.error(f"❌ Failed to send even without reply: {retry_error}")
-        else:
-            log.error(f"❌ Other BadRequest error: {error_msg}")
-        
-        nexus_doi_state.pop(doi, None)
-    
     except Exception as e:
-        log.error(f"❌ Unexpected error forwarding PDF to source group: {e}", exc_info=True)
+        log.error(f"❌ Unexpected error in connector handler: {e}", exc_info=True)
         log.error(f"❌ Error type: {type(e).__name__}")
-        log.error(f"❌ Error details - src_chat: {src_chat}, src_msg_id: {src_msg_id}, doi: {doi}")
         
         # Try to set error reaction
         try:
