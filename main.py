@@ -86,23 +86,44 @@ DOI_INDEX = load_doi_index()
 # =============================================
 async def set_reaction(bot, chat_id, message_id, emoji=None):
     """Set reaction on a message. Pass bot instance directly."""
-    reaction = [{"type": "emoji", "emoji": emoji}] if emoji else []
+    if not emoji:
+        return False
+    
     try:
-        await bot._post(
-            "setMessageReaction",
-            data={"chat_id": chat_id, "message_id": message_id, "reaction": reaction}
+        # Try the official method first
+        await bot.set_message_reaction(
+            chat_id=chat_id,
+            message_id=message_id,
+            reaction=[{"type": "emoji", "emoji": emoji}]
         )
         return True
+    except BadRequest as e:
+        error_msg = str(e).lower()
+        if "message not found" in error_msg or "message to react not found" in error_msg or "message_id_invalid" in error_msg:
+            log.warning(f"⚠️ Message {message_id} not found for reaction")
+            return False
+        elif "not enough rights" in error_msg or "forbidden" in error_msg:
+            log.warning(f"⚠️ Bot doesn't have permission to set reactions in chat {chat_id}")
+            return False
+        else:
+            log.warning(f"⚠️ Could not set reaction via bot API: {e}")
+            
+            # Try the manual POST method as fallback
+            try:
+                await bot._post(
+                    "setMessageReaction",
+                    data={
+                        "chat_id": chat_id, 
+                        "message_id": message_id, 
+                        "reaction": [{"type": "emoji", "emoji": emoji}]
+                    }
+                )
+                return True
+            except Exception as post_error:
+                log.warning(f"⚠️ Manual reaction post also failed: {post_error}")
+                return False
     except Exception as e:
         log.warning(f"⚠️ Could not set reaction: {e}")
-        return False
-
-async def is_admin(context, chat_id, user_id):
-    try:
-        member = await context.bot.get_chat_member(chat_id, user_id)
-        return member.status in ["creator", "administrator"]
-    except Exception as e:
-        log.warning(f"⚠️ Admin check failed: {e}")
         return False
 
 def cache_message(chat_id, message_id, data):
