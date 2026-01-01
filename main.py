@@ -8,7 +8,7 @@ from datetime import datetime
 from fastapi import FastAPI, Request
 from telegram import Update
 from telegram.ext import (
-    Application,
+    ApplicationBuilder,
     MessageHandler,
     CommandHandler,
     ContextTypes,
@@ -817,7 +817,7 @@ async def handle_stats_command(update: Update, context: ContextTypes.DEFAULT_TYP
 # =============================================
 WEBHOOK_PATH = f"/webhook/{BOT_TOKEN}"
 app = FastAPI()
-ptb_app: Application.builder | None = None
+ptb_app: ApplicationBuilder | None = None
 
 @app.post(WEBHOOK_PATH)
 async def webhook(request: Request):
@@ -841,7 +841,7 @@ async def startup():
     global ptb_app, tg, bot_application
 
     # Initialize Telegram Bot
-    ptb_app = Application.builder().token(BOT_TOKEN).build()
+    ptb_app = ApplicationBuilder().token(BOT_TOKEN).build()
     bot_application = ptb_app
 
     # Initialize Telethon FIRST (before adding handlers)
