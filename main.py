@@ -817,4 +817,3 @@ async def shutdown():
         await tg.disconnect()
 
     log.info(f"👋 Bot stopped | Nexus fallback: {nexus_status}")
-)
