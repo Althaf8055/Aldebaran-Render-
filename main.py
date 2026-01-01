@@ -59,6 +59,9 @@ nexus_doi_state = {}  # doi -> {'src_chat': chat_id, 'src_msg_id': msg_id, 'time
 nexus_bot_entity = None
 tg = None  # Telethon client
 
+# Global reference to bot application (needed for connector handler)
+bot_application = None
+
 # =============================================
 # LOAD DOI INDEX
 # =============================================
@@ -580,6 +583,8 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await verify_message_still_valid(src_chat, src_msg_id, doi):
             log.info(f"⚠️ Message validation failed for DOI {doi}")
             nexus_doi_state.pop(doi, None)
+            # Set error reaction
+            await set_reaction(context, src_chat, src_msg_id, "❌")
             return
         
         # Send PDF to source group as reply
@@ -590,12 +595,12 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_to_message_id=src_msg_id
         )
         
-        # Update reaction to success
-        await set_reaction(context, src_chat, src_msg_id, "✅")
+        # Update reaction to thumbs up (success)
+        await set_reaction(context, src_chat, src_msg_id, "👍")
         
         track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
         
-        log.info(f"✅ PDF sent to source group {src_chat} for DOI {doi} via Nexus")
+        log.info(f"✅ PDF sent to source group {src_chat} for DOI {doi} via Nexus with thumbs up reaction")
         
         # Clean up state
         nexus_doi_state.pop(doi, None)
@@ -712,7 +717,6 @@ WEBHOOK_PATH = f"/webhook/{BOT_TOKEN}"
 app = FastAPI()
 ptb_app: ApplicationBuilder | None = None
 
-# ADD THIS - Missing webhook endpoint!
 @app.post(WEBHOOK_PATH)
 async def webhook(request: Request):
     """Handle incoming webhook updates"""
@@ -732,10 +736,11 @@ async def health_check():
 
 @app.on_event("startup")
 async def startup():
-    global ptb_app, tg
+    global ptb_app, tg, bot_application
 
     # Initialize Telegram Bot
     ptb_app = ApplicationBuilder().token(BOT_TOKEN).build()
+    bot_application = ptb_app  # Store global reference
 
     # Command handlers
     ptb_app.add_handler(CommandHandler("react", handle_react_command))
@@ -826,5 +831,6 @@ async def shutdown():
         await ptb_app.shutdown()
     if tg:
         await tg.disconnect()
-
+    
+    nexus_status = "✅ Enabled" if tg and NEXUS_BOT else "❌ Disabled"
     log.info(f"👋 Bot stopped | Nexus fallback: {nexus_status}")
