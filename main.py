@@ -163,6 +163,7 @@ async def get_nexus_bot_entity():
         return nexus_bot_entity
     
     if not tg:
+        log.error("Telethon client not initialized")
         return None
     
     try:
@@ -171,22 +172,30 @@ async def get_nexus_bot_entity():
         
         # Get the entity
         nexus_bot_entity = await tg.get_entity(username)
-        log.info(f"Successfully resolved Nexus bot entity: {username}")
+        log.info(f"✅ Successfully resolved Nexus bot entity: {username} (ID: {nexus_bot_entity.id})")
         return nexus_bot_entity
     
     except Exception as e:
-        log.error(f"Error resolving Nexus bot entity '{NEXUS_BOT}': {e}")
-        log.info("Attempting to search for dialogs to cache entity...")
+        log.error(f"❌ Error resolving Nexus bot entity '{NEXUS_BOT}': {e}")
+        log.info("Attempting to search for bot in dialogs...")
         
         # Try to find the bot in dialogs
-        async for dialog in tg.iter_dialogs():
-            if dialog.is_user and dialog.entity.bot:
-                if dialog.entity.username and dialog.entity.username.lower() == NEXUS_BOT.lower().replace('@', ''):
-                    nexus_bot_entity = dialog.entity
-                    log.info(f"Found Nexus bot in dialogs: @{dialog.entity.username}")
-                    return nexus_bot_entity
+        try:
+            async for dialog in tg.iter_dialogs():
+                if dialog.is_user and dialog.entity.bot:
+                    if dialog.entity.username and dialog.entity.username.lower() == NEXUS_BOT.lower().replace('@', ''):
+                        nexus_bot_entity = dialog.entity
+                        log.info(f"✅ Found Nexus bot in dialogs: @{dialog.entity.username} (ID: {nexus_bot_entity.id})")
+                        return nexus_bot_entity
+        except Exception as dialog_error:
+            log.error(f"❌ Error searching dialogs: {dialog_error}")
         
-        log.error(f"Could not find Nexus bot with username: {NEXUS_BOT}")
+        log.error(f"❌ Could not find Nexus bot with username: {NEXUS_BOT}")
+        log.error("Please ensure:")
+        log.error("1. NEXUS_BOT environment variable is set correctly (e.g., '@NexusBot' or 'NexusBot')")
+        log.error("2. You have started a conversation with the bot at least once from the user account")
+        log.error("3. The bot username is spelled correctly")
+        
         return None
 
 async def click_button_by_keyword(message, keyword):
@@ -243,7 +252,7 @@ async def nexus_worker(bot_app):
     """Process DOI requests sequentially by querying Nexus bot"""
     log.info("Nexus worker started")
     
-    # Try to start the bot once at initialization
+    # Try to initialize/start conversation with Nexus bot once
     nexus_initialized = False
     
     while True:
@@ -288,11 +297,19 @@ async def nexus_worker(bot_app):
                 
                 log.info(f"✅ Message {src_msg_id} still exists after 10 seconds, proceeding with Nexus...")
                 
-                # Initialize bot if not done yet
+                # Get Nexus bot entity (KEY FIX: use the working method)
+                nexus_entity = await get_nexus_bot_entity()
+                if not nexus_entity:
+                    log.error("Nexus bot entity not available")
+                    await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
+                    nexus_doi_state.pop(doi, None)
+                    continue
+                
+                # Initialize bot if not done yet (send /start once)
                 if not nexus_initialized:
                     try:
-                        log.info(f"Attempting to start Nexus bot: {NEXUS_BOT}")
-                        await tg.send_message(NEXUS_BOT, '/start')
+                        log.info(f"Attempting to start Nexus bot")
+                        await tg.send_message(nexus_entity, '/start')
                         await asyncio.sleep(2)
                         nexus_initialized = True
                         log.info("✅ Nexus bot initialized with /start")
@@ -300,47 +317,18 @@ async def nexus_worker(bot_app):
                         log.warning(f"⚠️ Could not send /start to Nexus bot: {e}")
                         # Continue anyway, bot might already be started
                 
-                # Send DOI to Nexus bot (try multiple methods)
-                sent_msg = None
-                last_error = None
-                
-                # Method 1: Try with username directly
-                try:
-                    log.info(f"Attempting to send DOI to {NEXUS_BOT} (method 1: username)")
-                    sent_msg = await tg.send_message(NEXUS_BOT, doi)
-                    log.info(f"📤 Sent DOI to Nexus bot via username: {doi}")
-                except Exception as e:
-                    log.warning(f"⚠️ Method 1 failed: {e}")
-                    last_error = e
-                
-                # Method 2: Try with entity
-                if not sent_msg:
-                    try:
-                        nexus_entity = await get_nexus_bot_entity()
-                        if nexus_entity:
-                            log.info(f"Attempting to send DOI via entity (method 2), Entity ID: {nexus_entity.id}")
-                            sent_msg = await tg.send_message(nexus_entity, doi)
-                            log.info(f"📤 Sent DOI to Nexus bot via entity: {doi}")
-                        else:
-                            log.error("Nexus bot entity not available")
-                    except Exception as e:
-                        log.warning(f"⚠️ Method 2 failed: {e}")
-                        last_error = e
-                
-                if not sent_msg:
-                    log.error(f"❌ Failed to send DOI to Nexus bot after all attempts. Last error: {last_error}")
-                    await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
-                    nexus_doi_state.pop(doi, None)
-                    continue
+                # KEY FIX: Send DOI using entity (like working code)
+                sent_msg = await tg.send_message(nexus_entity, doi)
+                log.info(f"📤 Sent DOI to Nexus bot: {doi}")
                 
                 start_time = time.time()
                 pdf_found = False
                 timeout = 10  # 10 seconds timeout
                 
-                # Wait for response from Nexus bot
+                # Wait for response from Nexus bot (KEY FIX: use entity not username)
                 while time.time() - start_time < timeout:
                     messages = []
-                    async for msg in tg.iter_messages(NEXUS_BOT, limit=10, min_id=sent_msg.id):
+                    async for msg in tg.iter_messages(nexus_entity, limit=10, min_id=sent_msg.id):
                         messages.append(msg)
                     
                     for msg in reversed(messages):  # Process in chronological order
@@ -375,8 +363,8 @@ async def nexus_worker(bot_app):
                                     pdf_timeout = 15  # 15 seconds to wait for PDF
                                     
                                     while time.time() - pdf_wait_start < pdf_timeout:
-                                        # Check for new messages (PDF)
-                                        async for pdf_msg in tg.iter_messages(NEXUS_BOT, limit=10):
+                                        # Check for new messages (PDF) - KEY FIX: use entity
+                                        async for pdf_msg in tg.iter_messages(nexus_entity, limit=10):
                                             # Look for document (PDF)
                                             if pdf_msg.document and pdf_msg.id > msg.id:
                                                 log.info(f"✅ PDF received for DOI {doi}, forwarding to connector group")
@@ -898,14 +886,64 @@ async def startup():
     log.info(f"🔍 Nexus fallback: {nexus_status}")
 
 
-@app.on_event("shutdown")
-async def shutdown():
-    """Cleanup on shutdown"""
-    if ptb_app:
-        await ptb_app.stop()
-        await ptb_app.shutdown()
-    if tg:
-        await tg.disconnect()
-    
-    nexus_status = "✅ Enabled" if tg and NEXUS_BOT else "❌ Disabled"
-    log.info(f"👋 Bot stopped | Nexus fallback: {nexus_status}")
+@app.on_event("startup")
+async def startup():
+    global ptb_app, tg, bot_application
+
+    # Initialize Telegram Bot
+    ptb_app = ApplicationBuilder().token(BOT_TOKEN).build()
+    bot_application = ptb_app
+
+    # ... [your existing handlers] ...
+
+    await ptb_app.initialize()
+
+    # Set webhook
+    webhook_url = f"{RENDER_URL}{WEBHOOK_PATH}"
+    log.info(f"Setting webhook to: {webhook_url}")
+    await ptb_app.bot.set_webhook(webhook_url)
+
+    await ptb_app.start()
+
+    # Initialize Telethon
+    if API_ID and API_HASH and TELETHON_SESSION and NEXUS_BOT and CONNECTOR_GROUP:
+        try:
+            tg = TelegramClient(
+                StringSession(TELETHON_SESSION),
+                API_ID,
+                API_HASH
+            )
+            await tg.start()
+            log.info("✅ Telethon client started")
+
+            # Resolve Nexus bot entity early (CRITICAL)
+            nexus_entity = await get_nexus_bot_entity()
+            if not nexus_entity:
+                log.error("❌ Failed to resolve Nexus bot entity")
+                log.error("Bot will work in archive-only mode without Nexus fallback")
+                tg = None
+            else:
+                log.info(f"✅ Nexus bot entity resolved: ID={nexus_entity.id}, Username=@{nexus_entity.username}")
+                
+                # Start worker tasks only if entity resolution succeeded
+                asyncio.create_task(nexus_worker(ptb_app))
+                asyncio.create_task(cleanup_old_nexus_state())
+                log.info("✅ Nexus worker and cleanup tasks started")
+
+        except Exception as e:
+            log.error(f"❌ Telethon initialization failed: {e}", exc_info=True)
+            log.info("Bot will work in archive-only mode without Nexus fallback")
+            tg = None
+    else:
+        log.info("⚠️ Nexus fallback not configured (missing required environment variables)")
+        missing = []
+        if not API_ID: missing.append("API_ID")
+        if not API_HASH: missing.append("API_HASH")
+        if not TELETHON_SESSION: missing.append("TELETHON_SESSION")
+        if not NEXUS_BOT: missing.append("NEXUS_BOT")
+        if not CONNECTOR_GROUP: missing.append("CONNECTOR_GROUP")
+        log.info(f"Missing variables: {', '.join(missing)}")
+        tg = None
+
+    log.info("🚀 Enhanced webhook bot started on Render")
+    log.info(f"📊 Loaded {len(DOI_INDEX)} DOIs from index")
