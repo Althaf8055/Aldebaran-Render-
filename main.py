@@ -84,10 +84,11 @@ DOI_INDEX = load_doi_index()
 # =============================================
 # HELPER FUNCTIONS
 # =============================================
-async def set_reaction(context, chat_id, message_id, emoji=None):
+async def set_reaction(bot, chat_id, message_id, emoji=None):
+    """Set reaction on a message. Pass bot instance directly."""
     reaction = [{"type": "emoji", "emoji": emoji}] if emoji else []
     try:
-        await context.bot._post(
+        await bot._post(
             "setMessageReaction",
             data={"chat_id": chat_id, "message_id": message_id, "reaction": reaction}
         )
@@ -209,15 +210,15 @@ async def click_button_by_keyword(message, keyword):
     
     return False
 
-async def verify_message_still_valid(context, src_chat, src_msg_id, original_doi):
+async def verify_message_still_valid(bot, src_chat, src_msg_id, original_doi):
     """
     Verify that the original message still exists and contains the same DOI.
-    Uses the bot context to check message validity.
+    Uses the bot instance to check message validity.
     Returns True if valid, False otherwise.
     """
     try:
         # Try to set reaction to check if message exists
-        await context.bot._post(
+        await bot._post(
             "setMessageReaction",
             data={"chat_id": src_chat, "message_id": src_msg_id, "reaction": [{"type": "emoji", "emoji": "🔍"}]}
         )
@@ -471,7 +472,7 @@ async def handle_reaction_command(update: Update, context: ContextTypes.DEFAULT_
     emoji = None if remove else "👍"
     try:
         await asyncio.gather(
-            set_reaction(context, chat_id, message.reply_to_message.message_id, emoji),
+            set_reaction(context.bot, chat_id, message.reply_to_message.message_id, emoji),
             context.bot.delete_message(chat_id=chat_id, message_id=message.message_id),
             return_exceptions=True
         )
@@ -516,7 +517,7 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
         })
         
         # Step 1: Set reaction immediately
-        reaction_success = await set_reaction(context, SOURCE_GROUP_ID, original_message_id, "👍")
+        reaction_success = await set_reaction(context.bot, SOURCE_GROUP_ID, original_message_id, "👍")
         
         if not reaction_success:
             log.warning(f"⚠️ Could not set reaction for message {original_message_id} - message may be deleted")
@@ -611,7 +612,7 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     try:
         # FIX 3: Verify message still exists before sending
-        message_still_valid = await verify_message_still_valid(context, src_chat, src_msg_id, doi)
+        message_still_valid = await verify_message_still_valid(context.bot, src_chat, src_msg_id, doi)
         
         if not message_still_valid:
             log.info(f"⚠️ Message validation failed for DOI {doi}")
@@ -627,7 +628,7 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         
         # FIX 2: Update reaction to thumbs up (success)
-        await set_reaction(context, src_chat, src_msg_id, "👍")
+        await set_reaction(context.bot, src_chat, src_msg_id, "👍")
         
         track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
         
@@ -646,7 +647,7 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         log.error(f"❌ Error forwarding PDF to source group: {e}")
         # Set error reaction
-        await set_reaction(context, src_chat, src_msg_id, "❌")
+        await set_reaction(context.bot, src_chat, src_msg_id, "❌")
         nexus_doi_state.pop(doi, None)
 
 # =============================================
