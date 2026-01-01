@@ -728,13 +728,9 @@ async def startup():
     
     # Connector group handler for Nexus PDFs
     ptb_app.add_handler(MessageHandler(
-        filters.Document.ALL & filters.Chat(CONNECTOR_GROUP) if CONNECTOR_GROUP else filters.Document.ALL & filters.Regex(r'^),
+        filters.Document.ALL & filters.Chat(CONNECTOR_GROUP) if CONNECTOR_GROUP else filters.Document.ALL,
         connector_handler
     ))
-    
-    # Edit handler
-    ptb_app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, handle_message_edited))
-    
     await ptb_app.initialize()
     await ptb_app.bot.set_webhook(RENDER_URL + WEBHOOK_PATH)
     await ptb_app.start()
