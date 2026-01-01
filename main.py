@@ -817,7 +817,7 @@ async def handle_stats_command(update: Update, context: ContextTypes.DEFAULT_TYP
 # =============================================
 WEBHOOK_PATH = f"/webhook/{BOT_TOKEN}"
 app = FastAPI()
-ptb_app: ApplicationBuilder | None = None
+ptb_app: Application.builder | None = None
 
 @app.post(WEBHOOK_PATH)
 async def webhook(request: Request):
