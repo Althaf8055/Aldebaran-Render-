@@ -853,58 +853,6 @@ async def startup():
 
     await ptb_app.start()
 
-    # Initialize Telethon (Render-safe session string)
-    if API_ID and API_HASH and TELETHON_SESSION and NEXUS_BOT and CONNECTOR_GROUP:
-        try:
-            tg = TelegramClient(
-                StringSession(TELETHON_SESSION),
-                API_ID,
-                API_HASH
-            )
-            await tg.start()
-            log.info("✅ Telethon client started (session string)")
-
-            # Resolve Nexus bot entity
-            await get_nexus_bot_entity()
-            log.info("✅ Nexus bot entity resolved")
-
-            asyncio.create_task(nexus_worker(ptb_app))
-            asyncio.create_task(cleanup_old_nexus_state())
-            log.info("✅ Nexus worker and cleanup tasks started")
-
-        except Exception as e:
-            log.warning(f"⚠️ Telethon initialization failed: {e}")
-            log.info("Bot will work in archive-only mode without Nexus fallback")
-            tg = None
-    else:
-        log.info("⚠️ Nexus fallback not configured (missing API_ID, API_HASH, TELETHON_SESSION, NEXUS_BOT, or CONNECTOR_GROUP)")
-        tg = None
-
-    log.info("🚀 Enhanced webhook bot started on Render")
-    log.info(f"📊 Loaded {len(DOI_INDEX)} DOIs from index")
-    nexus_status = "✅ Enabled" if tg and NEXUS_BOT else "❌ Disabled"
-    log.info(f"🔍 Nexus fallback: {nexus_status}")
-
-
-@app.on_event("startup")
-async def startup():
-    global ptb_app, tg, bot_application
-
-    # Initialize Telegram Bot
-    ptb_app = ApplicationBuilder().token(BOT_TOKEN).build()
-    bot_application = ptb_app
-
-    # ... [your existing handlers] ...
-
-    await ptb_app.initialize()
-
-    # Set webhook
-    webhook_url = f"{RENDER_URL}{WEBHOOK_PATH}"
-    log.info(f"Setting webhook to: {webhook_url}")
-    await ptb_app.bot.set_webhook(webhook_url)
-
-    await ptb_app.start()
-
     # Initialize Telethon
     if API_ID and API_HASH and TELETHON_SESSION and NEXUS_BOT and CONNECTOR_GROUP:
         try:
@@ -947,3 +895,18 @@ async def startup():
 
     log.info("🚀 Enhanced webhook bot started on Render")
     log.info(f"📊 Loaded {len(DOI_INDEX)} DOIs from index")
+    nexus_status = "✅ Enabled" if tg and NEXUS_BOT else "❌ Disabled"
+    log.info(f"🔍 Nexus fallback: {nexus_status}")
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    """Cleanup on shutdown"""
+    if ptb_app:
+        await ptb_app.stop()
+        await ptb_app.shutdown()
+    if tg:
+        await tg.disconnect()
+    
+    nexus_status = "✅ Enabled" if tg and NEXUS_BOT else "❌ Disabled"
+    log.info(f"👋 Bot stopped | Nexus fallback: {nexus_status}")
