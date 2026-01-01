@@ -595,123 +595,54 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
         
         log.info(f"📥 Queued DOI for Nexus processing: {doi}")
 
+# =========================
+# BOT: CONNECTOR GROUP HANDLER
+# =========================
+CAPTION_TEXT = "اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
+
 async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle PDF documents in connector group and forward to source groups"""
     msg = update.message
-    if not msg or not msg.document or msg.chat.id != CONNECTOR_GROUP:
+    if not msg or not msg.document:
         return
     
-    log.info(f"📄 Document received in connector group - Caption: {msg.caption}")
-    log.info(f"📄 Document details - file_id: {msg.document.file_id}, mime_type: {msg.document.mime_type}")
+    logger.info("Document received in connector group")
     
     # Check caption for DOI
     caption = msg.caption or ""
     doi = valid_doi_message(caption)
     
-    if not doi:
-        log.info(f"⚠️ No valid DOI found in caption: {caption}")
+    if not doi or doi not in doi_state:
+        logger.info(f"No matching DOI state found for: {doi}")
         return
     
-    log.info(f"✅ Extracted DOI from caption: {doi}")
-    
-    if doi not in nexus_doi_state:
-        log.info(f"⚠️ No matching DOI state found for: {doi}")
-        log.info(f"📊 Available DOIs in state: {list(nexus_doi_state.keys())}")
-        return
-    
-    state = nexus_doi_state[doi]
+    state = doi_state[doi]
     src_chat = state['src_chat']
     src_msg_id = state['src_msg_id']
     
-    log.info(f"✅ Found state for DOI {doi} - src_chat: {src_chat}, src_msg_id: {src_msg_id}")
-    
     try:
-        # Verify message still exists using Telethon
-        log.info(f"🔍 Verifying message {src_msg_id} still exists in chat {src_chat}")
-        
-        try:
-            # Use Telethon to verify the message exists
-            msg_check = await tg.get_messages(src_chat, ids=src_msg_id)
-            if not msg_check:
-                log.info(f"⚠️ Message {src_msg_id} no longer exists")
-                nexus_doi_state.pop(doi, None)
-                return
-            
-            # Verify DOI hasn't changed
-            current_doi = valid_doi_message(msg_check.text)
-            if current_doi != doi:
-                log.info(f"⚠️ Message {src_msg_id} DOI changed from {doi} to {current_doi}")
-                nexus_doi_state.pop(doi, None)
-                return
-            
-            log.info(f"✅ Message {src_msg_id} verified successfully")
-            
-        except Exception as verify_error:
-            log.error(f"❌ Error verifying message: {verify_error}")
-            nexus_doi_state.pop(doi, None)
+        # Verify message still exists and has same DOI
+        if not await verify_message_still_valid(src_chat, src_msg_id, doi):
+            logger.info(f"Message validation failed for DOI {doi}")
+            doi_state.pop(doi, None)
             return
         
         # Send PDF to source group as reply
-        log.info(f"📤 Sending PDF to chat {src_chat} as reply to message {src_msg_id}")
-        
-        sent_msg = await context.bot.send_document(
+        await context.bot.send_document(
             chat_id=src_chat,
             document=msg.document.file_id,
-            caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین.",
+            caption=CAPTION_TEXT,
             reply_to_message_id=src_msg_id
         )
         
-        log.info(f"✅ PDF successfully sent to source group {src_chat} - message_id: {sent_msg.message_id}")
-        
-        # Update reaction to thumbs up (success)
-        reaction_result = await set_reaction(context.bot, src_chat, src_msg_id, "👍")
-        if reaction_result:
-            log.info(f"✅ Set 👍 reaction for message {src_msg_id}")
-        else:
-            log.info(f"⚠️ Could not set 👍 reaction (group may not support reactions)")
-        
-        track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
-        
-        log.info(f"✅ Complete: PDF sent for DOI {doi} via Nexus")
+        logger.info(f"PDF sent to source group {src_chat} for DOI {doi}")
         
         # Clean up state
-        nexus_doi_state.pop(doi, None)
-    
-    except BadRequest as e:
-        error_msg = str(e).lower()
-        log.error(f"❌ BadRequest error forwarding PDF: {e}")
-        log.error(f"❌ Error details - src_chat: {src_chat}, src_msg_id: {src_msg_id}, file_id: {msg.document.file_id}")
-        
-        if "reply message not found" in error_msg or "message to reply not found" in error_msg:
-            log.info(f"⚠️ Original message {src_msg_id} was deleted before PDF could be sent")
-            # Try sending without reply
-            try:
-                log.info(f"🔄 Attempting to send without reply...")
-                sent_msg = await context.bot.send_document(
-                    chat_id=src_chat,
-                    document=msg.document.file_id,
-                    caption=f"DOI: {doi}\n\nاگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
-                )
-                log.info(f"✅ PDF sent without reply - message_id: {sent_msg.message_id}")
-            except Exception as retry_error:
-                log.error(f"❌ Failed to send even without reply: {retry_error}")
-        else:
-            log.error(f"❌ Other BadRequest error: {error_msg}")
-        
-        nexus_doi_state.pop(doi, None)
+        doi_state.pop(doi, None)
     
     except Exception as e:
-        log.error(f"❌ Unexpected error forwarding PDF to source group: {e}", exc_info=True)
-        log.error(f"❌ Error type: {type(e).__name__}")
-        log.error(f"❌ Error details - src_chat: {src_chat}, src_msg_id: {src_msg_id}, doi: {doi}")
-        
-        # Try to set error reaction
-        try:
-            await set_reaction(context.bot, src_chat, src_msg_id, "❌")
-        except Exception as reaction_error:
-            log.error(f"❌ Could not set error reaction: {reaction_error}")
-        
-        nexus_doi_state.pop(doi, None)
+        logger.error(f"Error forwarding PDF to source group: {e}")
+        doi_state.pop(doi, None)
 
 # =============================================
 # DELETION & EDIT DETECTION
