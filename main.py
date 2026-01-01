@@ -772,7 +772,7 @@ async def startup():
     global ptb_app, tg, bot_application
 
     # Initialize Telegram Bot
-    ptb_app = ApplicationBuilder().token(BOT_TOKEN).build()
+    ptb_app = Application.builder().token(BOT_TOKEN).build()
     bot_application = ptb_app
 
     # Initialize Telethon FIRST (before adding handlers)
