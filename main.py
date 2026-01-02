@@ -598,68 +598,67 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle PDF documents in connector group and forward to source groups"""
     msg = update.message
-    # Log entry to verify handler is actually triggering
-    log.info(f"⚡ Connector handler triggered! Chat ID: {msg.chat_id} | Doc: {bool(msg.document)}")
-
+    
+    # Add logging to verify handler is triggering
+    logger.info(f"⚡ Connector handler triggered! Chat ID: {msg.chat_id if msg else 'None'} | Has document: {bool(msg.document) if msg else False}")
+    
     if not msg or not msg.document:
+        logger.info("No message or document found")
         return
+    
+    logger.info("Document received in connector group")
     
     # Check caption for DOI
     caption = msg.caption or ""
     doi = valid_doi_message(caption)
     
     if not doi:
-        log.info(f"⚠️ PDF received but no DOI found in caption: '{caption}'")
+        logger.info(f"⚠️ PDF received but no DOI found in caption: '{caption}'")
         return
     
-    # Check if we have state for this DOI
-    if doi not in nexus_doi_state:
-        log.info(f"⚠️ DOI {doi} received, but no matching state found in queue. (Race condition or restart?)")
+    if doi not in doi_state:
+        logger.info(f"⚠️ DOI {doi} received, but no matching state found in queue")
         return
     
-    state = nexus_doi_state[doi]
+    state = doi_state[doi]
     src_chat = state['src_chat']
     src_msg_id = state['src_msg_id']
     
-    log.info(f"✅ Processing DOI match: {doi} -> Target: {src_chat}")
-
+    logger.info(f"✅ Processing DOI match: {doi} -> Target chat: {src_chat}, reply to message: {src_msg_id}")
+    
     try:
-        # 1. Send PDF to source group
+        # Verify message still exists and has same DOI
+        if not await verify_message_still_valid(src_chat, src_msg_id, doi):
+            logger.info(f"Message validation failed for DOI {doi}")
+            doi_state.pop(doi, None)
+            return
+        
+        # Send PDF to source group as reply
         try:
             sent_msg = await context.bot.send_document(
                 chat_id=src_chat,
                 document=msg.document.file_id,
-                caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین.",
+                caption=CAPTION_TEXT,
                 reply_to_message_id=src_msg_id
             )
-        except BadRequest as e:
-            # Fallback: If original message was deleted, send without reply
-            if "reply message not found" in str(e).lower():
-                log.warning(f"⚠️ Original message {src_msg_id} deleted. Sending PDF without reply.")
-                sent_msg = await context.bot.send_document(
-                    chat_id=src_chat,
-                    document=msg.document.file_id,
-                    caption=f"DOI: {doi}\n\nاگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
-                )
-            else:
-                raise e
-
-        # 2. Set Success Reaction
-        await set_reaction(context.bot, src_chat, src_msg_id, "👍")
+            logger.info(f"✅ PDF successfully sent to source group {src_chat} for DOI {doi}")
+            
+        except Exception as send_error:
+            # Fallback: If original message was deleted or reply fails, send without reply
+            logger.warning(f"⚠️ Failed to send as reply (error: {send_error}). Trying without reply...")
+            sent_msg = await context.bot.send_document(
+                chat_id=src_chat,
+                document=msg.document.file_id,
+                caption=f"DOI: {doi}\n\n{CAPTION_TEXT}"
+            )
+            logger.info(f"✅ PDF sent to source group {src_chat} without reply for DOI {doi}")
         
-        # 3. Track for auto-deletion
-        track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
-        
-        log.info(f"✅ Successfully forwarded PDF for {doi} to {src_chat}")
-
     except Exception as e:
-        log.error(f"❌ Error in connector_handler forwarding: {e}", exc_info=True)
-        # Try to notify via reaction
-        await set_reaction(context.bot, src_chat, src_msg_id, "❌")
+        logger.error(f"❌ Error forwarding PDF to source group: {e}", exc_info=True)
     
     finally:
         # Always clean up state to prevent memory leaks
-        nexus_doi_state.pop(doi, None)
+        doi_state.pop(doi, None)
 
 # =============================================
 # DELETION & EDIT DETECTION
