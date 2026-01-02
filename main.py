@@ -354,19 +354,11 @@ async def nexus_worker(bot_app):
                                             if pdf_msg.document and pdf_msg.id > msg.id:
                                                 log.info(f"✅ PDF received for DOI {doi}, forwarding to connector group")
                                                 
-                                                # Send to connector group using Telethon
-                                                log.info(f"   Connector group ID: {CONNECTOR_GROUP}")
-                                                log.info(f"   Document size: {pdf_msg.document.size} bytes")
-                                                
-                                                sent_to_connector = await tg.send_message(
+                                                await tg.send_file(
                                                     CONNECTOR_GROUP,
-                                                    f"DOI: {doi}",
-                                                    file=pdf_msg.document
+                                                    pdf_msg.document,
+                                                    caption=f"DOI: {doi}"
                                                 )
-                                                
-                                                log.info(f"✅ PDF sent to connector group, message ID: {sent_to_connector.id}")
-                                                log.info(f"   Waiting for bot to process via webhook...")
-                                                
                                                 pdf_found = True
                                                 break
                                         
@@ -606,92 +598,120 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle PDF documents in connector group and forward to source groups"""
     msg = update.message
-    
-    # Add logging to verify handler is triggering
-    log.info(f"⚡ Connector handler triggered! Chat ID: {msg.chat_id if msg else 'None'} | Has document: {bool(msg.document) if msg else False}")
-    
-    if not msg or not msg.document:
-        log.info("No message or document found")
+    if not msg or not msg.document or msg.chat.id != CONNECTOR_GROUP:
         return
     
-    log.info("Document received in connector group")
+    log.info(f"📄 Document received in connector group - Caption: {msg.caption}")
+    log.info(f"📄 Document details - file_id: {msg.document.file_id}, mime_type: {msg.document.mime_type}")
     
     # Check caption for DOI
     caption = msg.caption or ""
     doi = valid_doi_message(caption)
     
     if not doi:
-        log.info(f"⚠️ PDF received but no DOI found in caption: '{caption}'")
+        log.info(f"⚠️ No valid DOI found in caption: {caption}")
         return
     
-    # Check if we have state for this DOI
+    log.info(f"✅ Extracted DOI from caption: {doi}")
+    
     if doi not in nexus_doi_state:
-        log.info(f"⚠️ DOI {doi} received, but no matching state found in queue")
+        log.info(f"⚠️ No matching DOI state found for: {doi}")
+        log.info(f"📊 Available DOIs in state: {list(nexus_doi_state.keys())}")
         return
     
     state = nexus_doi_state[doi]
     src_chat = state['src_chat']
     src_msg_id = state['src_msg_id']
     
-    log.info(f"✅ Processing DOI match: {doi} -> Target chat: {src_chat}, reply to message: {src_msg_id}")
+    log.info(f"✅ Found state for DOI {doi} - src_chat: {src_chat}, src_msg_id: {src_msg_id}")
     
     try:
-        # Send PDF to source group as reply using file_id (zero bandwidth!)
+        # Verify message still exists using Telethon
+        log.info(f"🔍 Verifying message {src_msg_id} still exists in chat {src_chat}")
+        
         try:
-            sent_msg = await context.bot.send_document(
-                chat_id=src_chat,
-                document=msg.document.file_id,  # Uses file_id - zero bandwidth!
-                caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین.",
-                reply_to_message_id=src_msg_id
-            )
-            log.info(f"✅ PDF successfully sent to source group {src_chat} for DOI {doi} (zero bandwidth - file_id forwarding)")
+            # Use Telethon to verify the message exists
+            msg_check = await tg.get_messages(src_chat, ids=src_msg_id)
+            if not msg_check:
+                log.info(f"⚠️ Message {src_msg_id} no longer exists")
+                nexus_doi_state.pop(doi, None)
+                return
             
-            # Set success reaction
-            await set_reaction(context.bot, src_chat, src_msg_id, "👍")
+            # Verify DOI hasn't changed
+            current_doi = valid_doi_message(msg_check.text)
+            if current_doi != doi:
+                log.info(f"⚠️ Message {src_msg_id} DOI changed from {doi} to {current_doi}")
+                nexus_doi_state.pop(doi, None)
+                return
             
-            # Track for auto-deletion
-            track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
+            log.info(f"✅ Message {src_msg_id} verified successfully")
             
-        except BadRequest as e:
-            error_msg = str(e).lower()
-            # Fallback: If original message was deleted, send without reply
-            if "reply message not found" in error_msg or "message not found" in error_msg:
-                log.warning(f"⚠️ Original message {src_msg_id} deleted. Sending PDF without reply.")
+        except Exception as verify_error:
+            log.error(f"❌ Error verifying message: {verify_error}")
+            nexus_doi_state.pop(doi, None)
+            return
+        
+        # Send PDF to source group as reply
+        log.info(f"📤 Sending PDF to chat {src_chat} as reply to message {src_msg_id}")
+        
+        sent_msg = await context.bot.send_document(
+            chat_id=src_chat,
+            document=msg.document.file_id,
+            caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین.",
+            reply_to_message_id=src_msg_id
+        )
+        
+        log.info(f"✅ PDF successfully sent to source group {src_chat} - message_id: {sent_msg.message_id}")
+        
+        # Update reaction to thumbs up (success)
+        reaction_result = await set_reaction(context.bot, src_chat, src_msg_id, "👍")
+        if reaction_result:
+            log.info(f"✅ Set 👍 reaction for message {src_msg_id}")
+        else:
+            log.info(f"⚠️ Could not set 👍 reaction (group may not support reactions)")
+        
+        track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
+        
+        log.info(f"✅ Complete: PDF sent for DOI {doi} via Nexus")
+        
+        # Clean up state
+        nexus_doi_state.pop(doi, None)
+    
+    except BadRequest as e:
+        error_msg = str(e).lower()
+        log.error(f"❌ BadRequest error forwarding PDF: {e}")
+        log.error(f"❌ Error details - src_chat: {src_chat}, src_msg_id: {src_msg_id}, file_id: {msg.document.file_id}")
+        
+        if "reply message not found" in error_msg or "message to reply not found" in error_msg:
+            log.info(f"⚠️ Original message {src_msg_id} was deleted before PDF could be sent")
+            # Try sending without reply
+            try:
+                log.info(f"🔄 Attempting to send without reply...")
                 sent_msg = await context.bot.send_document(
                     chat_id=src_chat,
                     document=msg.document.file_id,
                     caption=f"DOI: {doi}\n\nاگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
                 )
-                log.info(f"✅ PDF sent to source group {src_chat} without reply for DOI {doi}")
-                track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
-            else:
-                raise e
+                log.info(f"✅ PDF sent without reply - message_id: {sent_msg.message_id}")
+            except Exception as retry_error:
+                log.error(f"❌ Failed to send even without reply: {retry_error}")
+        else:
+            log.error(f"❌ Other BadRequest error: {error_msg}")
         
+        nexus_doi_state.pop(doi, None)
+    
     except Exception as e:
-        log.error(f"❌ Error forwarding PDF to source group: {e}", exc_info=True)
-        # Try to notify via reaction
+        log.error(f"❌ Unexpected error forwarding PDF to source group: {e}", exc_info=True)
+        log.error(f"❌ Error type: {type(e).__name__}")
+        log.error(f"❌ Error details - src_chat: {src_chat}, src_msg_id: {src_msg_id}, doi: {doi}")
+        
+        # Try to set error reaction
         try:
             await set_reaction(context.bot, src_chat, src_msg_id, "❌")
-        except:
-            pass
-    
-    finally:
-        # Always clean up state to prevent memory leaks
+        except Exception as reaction_error:
+            log.error(f"❌ Could not set error reaction: {reaction_error}")
+        
         nexus_doi_state.pop(doi, None)
-        log.info(f"🧹 Cleaned up state for DOI: {doi}")
-
-
-async def debug_connector_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Debug handler to see all messages in connector group"""
-    msg = update.message
-    if msg and msg.chat_id == CONNECTOR_GROUP:
-        log.info(f"🐛 DEBUG: Message received in connector group")
-        log.info(f"   Chat ID: {msg.chat_id}")
-        log.info(f"   Message ID: {msg.message_id}")
-        log.info(f"   Has document: {bool(msg.document)}")
-        log.info(f"   Caption: {msg.caption}")
-        log.info(f"   From: {msg.from_user.username if msg.from_user else 'None'}")
-
 
 # =============================================
 # DELETION & EDIT DETECTION
@@ -804,23 +824,11 @@ async def webhook(request: Request):
     """Handle incoming webhook updates"""
     try:
         data = await request.json()
-        
-        # Debug: Log ALL incoming updates
-        log.info(f"📨 Webhook received update")
-        if "message" in data:
-            msg = data["message"]
-            chat_id = msg.get("chat", {}).get("id")
-            msg_id = msg.get("message_id")
-            has_doc = "document" in msg
-            log.info(f"   Message from chat {chat_id}, msg_id: {msg_id}, has_document: {has_doc}")
-            if chat_id == CONNECTOR_GROUP:
-                log.info(f"   ✅ THIS IS FROM CONNECTOR GROUP!")
-        
         update = Update.de_json(data, ptb_app.bot)
         await ptb_app.process_update(update)
         return {"ok": True}
     except Exception as e:
-        log.error(f"❌ Webhook error: {e}", exc_info=True)
+        log.error(f"❌ Webhook error: {e}")
         return {"ok": False}
 
 @app.get("/")
@@ -832,104 +840,135 @@ async def health_check():
 async def startup():
     global ptb_app, tg, bot_application
 
-    log.info("🚀 Starting up...")
-
-    # 1. Initialize Telegram Bot (PTB)
+    # Initialize Telegram Bot
     ptb_app = ApplicationBuilder().token(BOT_TOKEN).build()
     bot_application = ptb_app
 
-    # 2. Check bot membership
-    if CONNECTOR_GROUP:
+    # Initialize Telethon FIRST (before adding handlers)
+    if API_ID and API_HASH and TELETHON_SESSION and NEXUS_BOT and CONNECTOR_GROUP:
         try:
-            bot_member = await ptb_app.bot.get_chat_member(CONNECTOR_GROUP, ptb_app.bot.id)
-            log.info(f"✅ Bot is member of connector group")
-            log.info(f"   Bot status: {bot_member.status}")
-            log.info(f"   Bot ID: {ptb_app.bot.id}")
-            
-            chat_info = await ptb_app.bot.get_chat(CONNECTOR_GROUP)
-            log.info(f"   Group title: {chat_info.title}")
-            log.info(f"   Group type: {chat_info.type}")
-            
-            # CRITICAL: Check if group allows bots to receive messages
-            if chat_info.type in ["group", "supergroup"]:
-                log.info(f"   ✅ Group type supports bot messages")
-            else:
-                log.warning(f"   ⚠️ Unusual group type: {chat_info.type}")
-                
-        except Exception as e:
-            log.error(f"❌ CRITICAL: Bot is NOT a member of connector group: {e}")
-            log.error(f"   Please add bot (ID: {ptb_app.bot.id}) to group {CONNECTOR_GROUP}")
-            # Don't return - continue startup to see other errors
+            tg = TelegramClient(
+                StringSession(TELETHON_SESSION),
+                API_ID,
+                API_HASH
+            )
+            await tg.start()
+            log.info("✅ Telethon client started")
 
-    # 3. Register handlers (IMPORTANT: Order matters!)
-    if CONNECTOR_GROUP:
-        # Connector handler - most specific first
+            # Resolve Nexus bot entity
+            nexus_entity = await get_nexus_bot_entity()
+            if not nexus_entity:
+                log.error("❌ Failed to resolve Nexus bot entity")
+                tg = None
+            else:
+                log.info(f"✅ Nexus bot entity resolved: ID={nexus_entity.id}")
+                
+                # Start worker tasks
+                asyncio.create_task(nexus_worker(ptb_app))
+                asyncio.create_task(cleanup_old_nexus_state())
+                log.info("✅ Nexus worker and cleanup tasks started")
+
+        except Exception as e:
+            log.error(f"❌ Telethon initialization failed: {e}", exc_info=True)
+            tg = None
+    else:
+        log.info("⚠️ Nexus fallback not configured")
+        tg = None
+
+    # Now add handlers (after tg is initialized)
+    ptb_app.add_handler(CommandHandler("react", handle_react_command))
+    ptb_app.add_handler(CommandHandler("remove", handle_remove_command))
+    ptb_app.add_handler(CommandHandler("reload", handle_reload_command))
+    ptb_app.add_handler(CommandHandler("stats", handle_stats_command))
+
+    # Connector group handler
+    if CONNECTOR_GROUP and tg:  # Only add if tg is available
         ptb_app.add_handler(
             MessageHandler(
                 filters.Document.ALL & filters.Chat(CONNECTOR_GROUP),
                 connector_handler
             )
         )
-        log.info(f"✅ Connector handler registered")
-        
-        # Debug handler - catch all messages from connector group
-        ptb_app.add_handler(
-            MessageHandler(
-                filters.Chat(CONNECTOR_GROUP) & ~filters.COMMAND,
-                debug_connector_messages
-            )
+        log.info(f"✅ Connector handler registered for group {CONNECTOR_GROUP}")
+
+    # PDF reply handler
+    ptb_app.add_handler(
+        MessageHandler(
+            filters.Document.PDF & filters.REPLY,
+            pdf_reply_handler
         )
-        log.info(f"✅ Debug handler registered")
+    )
 
-    # Register other handlers
-    ptb_app.add_handler(CommandHandler("react", handle_react_command))
-    ptb_app.add_handler(CommandHandler("remove", handle_remove_command))
-    ptb_app.add_handler(CommandHandler("reload", handle_reload_command))
-    ptb_app.add_handler(CommandHandler("stats", handle_stats_command))
-    ptb_app.add_handler(MessageHandler(filters.Document.PDF & filters.REPLY, pdf_reply_handler))
-    ptb_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Chat(SOURCE_GROUP_ID), handle_doi_request))
-    ptb_app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, handle_message_edited))
+    # DOI request handler
+    ptb_app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND & filters.Chat(SOURCE_GROUP_ID),
+            handle_doi_request
+        )
+    )
 
-    # 4. Initialize Telethon
+    # Edit handler
+    ptb_app.add_handler(
+        MessageHandler(
+            filters.UpdateType.EDITED_MESSAGE,
+            handle_message_edited
+        )
+    )
+
+    await ptb_app.initialize()
+
+    # Set webhook
+    webhook_url = f"{RENDER_URL}{WEBHOOK_PATH}"
+    log.info(f"Setting webhook to: {webhook_url}")
+    await ptb_app.bot.set_webhook(webhook_url)
+
+    await ptb_app.start()
+
+    # Initialize Telethon
     if API_ID and API_HASH and TELETHON_SESSION and NEXUS_BOT and CONNECTOR_GROUP:
         try:
-            tg = TelegramClient(StringSession(TELETHON_SESSION), API_ID, API_HASH)
+            tg = TelegramClient(
+                StringSession(TELETHON_SESSION),
+                API_ID,
+                API_HASH
+            )
             await tg.start()
             log.info("✅ Telethon client started")
 
+            # Resolve Nexus bot entity early (CRITICAL)
             nexus_entity = await get_nexus_bot_entity()
             if not nexus_entity:
                 log.error("❌ Failed to resolve Nexus bot entity")
+                log.error("Bot will work in archive-only mode without Nexus fallback")
+                tg = None
             else:
-                log.info(f"✅ Nexus bot resolved: ID={nexus_entity.id}")
+                log.info(f"✅ Nexus bot entity resolved: ID={nexus_entity.id}, Username=@{nexus_entity.username}")
+                
+                # Start worker tasks only if entity resolution succeeded
                 asyncio.create_task(nexus_worker(ptb_app))
                 asyncio.create_task(cleanup_old_nexus_state())
-                log.info("✅ Nexus worker started")
-        except Exception as e:
-            log.error(f"❌ Telethon initialization failed: {e}")
-            tg = None
+                log.info("✅ Nexus worker and cleanup tasks started")
 
-    # 5. Set webhook with proper configuration
-    await ptb_app.initialize()
-    webhook_url = f"{RENDER_URL}{WEBHOOK_PATH}"
-    
-    log.info(f"🌐 Setting webhook to: {webhook_url}")
-    
-    # IMPORTANT: Set allowed_updates to receive all message types
-    await ptb_app.bot.set_webhook(
-        url=webhook_url,
-        allowed_updates=["message", "edited_message", "callback_query"]
-    )
-    
-    # Verify webhook was set
-    webhook_info = await ptb_app.bot.get_webhook_info()
-    log.info(f"✅ Webhook info:")
-    log.info(f"   URL: {webhook_info.url}")
-    log.info(f"   Pending updates: {webhook_info.pending_update_count}")
-    log.info(f"   Allowed updates: {webhook_info.allowed_updates}")
-    
-    await ptb_app.start()
-    log.info("✅ Bot startup complete")
+        except Exception as e:
+            log.error(f"❌ Telethon initialization failed: {e}", exc_info=True)
+            log.info("Bot will work in archive-only mode without Nexus fallback")
+            tg = None
+    else:
+        log.info("⚠️ Nexus fallback not configured (missing required environment variables)")
+        missing = []
+        if not API_ID: missing.append("API_ID")
+        if not API_HASH: missing.append("API_HASH")
+        if not TELETHON_SESSION: missing.append("TELETHON_SESSION")
+        if not NEXUS_BOT: missing.append("NEXUS_BOT")
+        if not CONNECTOR_GROUP: missing.append("CONNECTOR_GROUP")
+        log.info(f"Missing variables: {', '.join(missing)}")
+        tg = None
+
+    log.info("🚀 Enhanced webhook bot started on Render")
+    log.info(f"📊 Loaded {len(DOI_INDEX)} DOIs from index")
+    nexus_status = "✅ Enabled" if tg and NEXUS_BOT else "❌ Disabled"
+    log.info(f"🔍 Nexus fallback: {nexus_status}")
+
 
 @app.on_event("shutdown")
 async def shutdown():
