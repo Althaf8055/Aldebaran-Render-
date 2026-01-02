@@ -361,41 +361,72 @@ async def nexus_worker(bot_app):
                                     await asyncio.sleep(3)
                                     log.info(f"✅ 3-second delay completed after button click")
                                     
-                                    # Wait for PDF to arrive after clicking
-                                    pdf_wait_start = time.time()
-                                    pdf_timeout = 40
+                                    # NEW FEATURE: Check for download indicator (⬇️ emoji)
+                                    download_indicator_found = False
+                                    indicator_check_start = time.time()
+                                    indicator_timeout = 10  # Check for 10 seconds
                                     
-                                    while time.time() - pdf_wait_start < pdf_timeout:
-                                        async for pdf_msg in tg.iter_messages(nexus_entity, limit=10):
-                                            if pdf_msg.document and pdf_msg.id > msg.id:
-                                                log.info(f"✅ PDF received for DOI {doi}")
-                                                
-                                                # Mark this DOI as "pdf_ready" so connector knows which PDF to expect
-                                                nexus_doi_state[doi_normalized]['pdf_ready'] = True
-                                                nexus_doi_state[doi_normalized]['pdf_ready_time'] = time.time()
-                                                
-                                                # Forward to connector group
-                                                file_id_msg = await tg.forward_messages(
-                                                    CONNECTOR_GROUP,
-                                                    pdf_msg.id,
-                                                    nexus_entity
-                                                )
-                                                
-                                                log.info(f"✅ PDF forwarded to connector group with file_id (zero bandwidth)")
-                                                log.info(f"⏳ Connector will process and send to original group...")
-                                                
-                                                # DON'T wait here - connector handler will work independently
-                                                pdf_found = True
+                                    log.info(f"🔎 Checking for download indicator (⬇️) after button click...")
+                                    
+                                    while time.time() - indicator_check_start < indicator_timeout:
+                                        async for indicator_msg in tg.iter_messages(nexus_entity, limit=20, min_id=msg.id):
+                                            msg_text = indicator_msg.text or ""
+                                            
+                                            # Check if message contains the download emoji
+                                            if "⬇️" in msg_text:
+                                                download_indicator_found = True
+                                                log.info(f"✅ Download indicator (⬇️) found! Bot will upload PDF soon.")
                                                 break
                                         
-                                        if pdf_found:
+                                        if download_indicator_found:
                                             break
                                         
                                         await asyncio.sleep(0.5)
                                     
-                                    if not pdf_found:
-                                        log.warning(f"⏱️ Timeout waiting for PDF after button click for DOI {doi}")
-                                        await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
+                                    if download_indicator_found:
+                                        log.info(f"⏳ Download indicator detected, waiting for PDF upload (up to 40 seconds)...")
+                                        # Wait for PDF to arrive after download indicator
+                                        pdf_wait_start = time.time()
+                                        pdf_timeout = 40
+                                        
+                                        while time.time() - pdf_wait_start < pdf_timeout:
+                                            async for pdf_msg in tg.iter_messages(nexus_entity, limit=10):
+                                                if pdf_msg.document and pdf_msg.id > msg.id:
+                                                    log.info(f"✅ PDF received for DOI {doi}")
+                                                    
+                                                    # Mark this DOI as "pdf_ready" so connector knows which PDF to expect
+                                                    nexus_doi_state[doi_normalized]['pdf_ready'] = True
+                                                    nexus_doi_state[doi_normalized]['pdf_ready_time'] = time.time()
+                                                    
+                                                    # Forward to connector group
+                                                    file_id_msg = await tg.forward_messages(
+                                                        CONNECTOR_GROUP,
+                                                        pdf_msg.id,
+                                                        nexus_entity
+                                                    )
+                                                    
+                                                    log.info(f"✅ PDF forwarded to connector group with file_id (zero bandwidth)")
+                                                    log.info(f"⏳ Connector will process and send to original group...")
+                                                    
+                                                    # DON'T wait here - connector handler will work independently
+                                                    pdf_found = True
+                                                    break
+                                            
+                                            if pdf_found:
+                                                break
+                                            
+                                            await asyncio.sleep(0.5)
+                                        
+                                        if not pdf_found:
+                                            log.warning(f"⏱️ Timeout (40s) waiting for PDF after download indicator for DOI {doi}")
+                                            await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
+                                    
+                                    else:
+                                        # No download indicator found
+                                        log.info(f"ℹ️ No download indicator (⬇️) found after {indicator_timeout}s - skipping to next request")
+                                        log.info(f"⏭️ Moving to next DOI in queue...")
+                                        # Don't set error reaction, just move on
+                                        pdf_found = True  # Set to true to break out of loops
                                 else:
                                     log.error(f"❌ Failed to click PDF button for DOI {doi}")
                                     await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
@@ -413,7 +444,7 @@ async def nexus_worker(bot_app):
                     nexus_doi_state.pop(doi_normalized, None)
                 else:
                     # PDF forwarded successfully - connector will handle delivery
-                    log.info(f"✅ PDF forwarded to connector for DOI {doi}")
+                    log.info(f"✅ Completed processing for DOI {doi}")
             
             except FloodWaitError as e:
                 log.warning(f"⚠️ Flood wait error: {e.seconds} seconds")
