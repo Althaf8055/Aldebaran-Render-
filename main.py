@@ -61,7 +61,9 @@ tg = None  # Telethon client
 
 # Global reference to bot application (needed for connector handler)
 bot_application = None
-
+# DOI processing control
+processing_lock = None  # Will be initialized in startup
+active_doi_requests = set()  # Track DOIs currently being processed
 # =============================================
 # LOAD DOI INDEX
 # =============================================
@@ -1030,7 +1032,11 @@ async def health_check():
 
 @app.on_event("startup")
 async def startup():
-    global ptb_app, tg, bot_application
+    global ptb_app, tg, bot_application, processing_lock
+    
+    # Initialize the processing lock
+    processing_lock = asyncio.Lock()
+    log.info("✅ Processing lock initialized")
 
     # Initialize Telegram Bot
     ptb_app = ApplicationBuilder().token(BOT_TOKEN).build()
