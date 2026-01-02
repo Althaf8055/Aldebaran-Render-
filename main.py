@@ -64,6 +64,7 @@ bot_application = None
 # DOI processing control
 processing_lock = None  # Will be initialized in startup
 active_doi_requests = set()  # Track DOIs currently being processed
+nexus_processing_complete = None  # Will be initialized in startup - signals when Nexus finishes
 # =============================================
 # LOAD DOI INDEX
 # =============================================
@@ -267,6 +268,7 @@ async def nexus_worker(bot_app):
             doi_normalized = doi.lower()
             
             log.info(f"🔍 Processing DOI via Nexus: {doi} (Queue remaining: {nexus_queue.qsize()})")
+            log.info(f"⏳ This DOI will be fully processed before next one starts")
             
             # Store in state (normalized to lowercase)
             nexus_doi_state[doi_normalized] = {
@@ -374,13 +376,26 @@ async def nexus_worker(bot_app):
                                                     caption=f"DOI: {doi}"
                                                 )
                                                 
-                                                log.info(f"✅ PDF forwarded to connector group, waiting 3 seconds...")
+                                                log.info(f"✅ PDF forwarded to connector group")
+                                                log.info(f"⏳ Now waiting for connector_handler to send PDF to original group...")
                                                 
-                                                # 3-second delay after forwarding PDF
-                                                await asyncio.sleep(3)
-                                                log.info(f"✅ 3-second delay completed after forwarding PDF")
+                                                # Wait for connector handler to process and send to original group
+                                                # Give it up to 30 seconds to complete
+                                                connector_wait_start = time.time()
+                                                connector_timeout = 30
                                                 
-                                                pdf_found = True
+                                                while time.time() - connector_wait_start < connector_timeout:
+                                                    # Check if DOI has been removed from state (means connector finished)
+                                                    if doi_normalized not in nexus_doi_state:
+                                                        log.info(f"✅ Connector handler completed for DOI {doi}")
+                                                        pdf_found = True
+                                                        break
+                                                    await asyncio.sleep(0.5)
+                                                
+                                                if not pdf_found:
+                                                    log.warning(f"⏱️ Timeout waiting for connector handler for DOI {doi}")
+                                                    pdf_found = True  # Still mark as found to exit loops
+                                                
                                                 break
                                         
                                         if pdf_found:
@@ -422,6 +437,12 @@ async def nexus_worker(bot_app):
                 async with processing_lock:
                     active_doi_requests.discard(doi_normalized)
                 
+                log.info(f"✅ Fully completed processing DOI: {doi}")
+                
+                # CRITICAL: Signal that processing is complete
+                nexus_processing_complete.set()
+                log.info(f"✅ Signaled completion - next DOI can now be processed")
+                
                 # Final 3-second delay before processing next request
                 log.info(f"⏱️ Waiting 3 seconds before processing next request...")
                 await asyncio.sleep(3)
@@ -430,6 +451,8 @@ async def nexus_worker(bot_app):
         
         except Exception as e:
             log.error(f"❌ Unexpected error in nexus worker: {e}", exc_info=True)
+            # Make sure to set the event even on error
+            nexus_processing_complete.set()
             await asyncio.sleep(5)
 
 
@@ -524,8 +547,9 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         log.info(f"✅ Complete: PDF sent for DOI {doi} via Nexus")
         
-        # Clean up state
+        # Clean up state - THIS SIGNALS TO WORKER THAT WE'RE DONE
         nexus_doi_state.pop(doi_normalized, None)
+        log.info(f"✅ Removed DOI {doi} from nexus_doi_state - worker can proceed")
     
     except BadRequest as e:
         error_msg = str(e).lower()
@@ -755,7 +779,15 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 "archive_message_id": None
             })
             
-            # Queue for Nexus processing (the worker will handle the 10-second wait)
+            # CRITICAL: Wait for any previous Nexus processing to complete
+            log.info(f"⏳ Waiting for previous Nexus processing to complete before queuing DOI: {doi}")
+            await nexus_processing_complete.wait()
+            log.info(f"✅ Previous processing complete, now queuing DOI: {doi}")
+            
+            # Clear the event BEFORE queuing (so next request will wait)
+            nexus_processing_complete.clear()
+            
+            # Queue for Nexus processing
             await nexus_queue.put({
                 'doi': doi,
                 'src_chat': SOURCE_GROUP_ID,
@@ -766,16 +798,12 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
             log.info(f"📥 Queued DOI for Nexus processing: {doi} (Queue size: {nexus_queue.qsize()})")
     
     finally:
-        # Always remove from active requests when done
-        async with processing_lock:
-            active_doi_requests.discard(doi_normalized)
-        log.info(f"✅ Released DOI from active processing: {doi}")
-
-# Also update nexus_worker to normalize DOI when storing in state:
-# Around line 223, change:
-#     nexus_doi_state[doi] = {
-# To:
-#     nexus_doi_state[doi.lower()] = {
+        # Remove from active requests only for archive requests
+        # For Nexus requests, removal happens in nexus_worker after complete processing
+        if doi_normalized in DOI_INDEX:
+            async with processing_lock:
+                active_doi_requests.discard(doi_normalized)
+            log.info(f"✅ Released DOI from active processing (archive): {doi}")
 
 async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle PDF documents in connector group and forward to source groups"""
@@ -1032,11 +1060,13 @@ async def health_check():
 
 @app.on_event("startup")
 async def startup():
-    global ptb_app, tg, bot_application, processing_lock
+    global ptb_app, tg, bot_application, processing_lock, nexus_processing_complete
     
-    # Initialize the processing lock
+    # Initialize the processing lock and event
     processing_lock = asyncio.Lock()
-    log.info("✅ Processing lock initialized")
+    nexus_processing_complete = asyncio.Event()
+    nexus_processing_complete.set()  # Initially set (not processing anything)
+    log.info("✅ Processing lock and completion event initialized")
 
     # Initialize Telegram Bot
     ptb_app = ApplicationBuilder().token(BOT_TOKEN).build()
