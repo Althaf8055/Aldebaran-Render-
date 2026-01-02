@@ -384,6 +384,10 @@ async def nexus_worker(bot_app):
                                                 log.info(f"✅ PDF forwarded to connector group with file_id (zero bandwidth)")
                                                 log.info(f"⏳ Connector will process and send to original group...")
                                                 
+                                                # Add 3-second delay after forwarding to connector
+                                                await asyncio.sleep(3)
+                                                log.info(f"✅ 3-second delay completed after forwarding to connector")
+                                                
                                                 pdf_found = True
                                                 break
                                         
