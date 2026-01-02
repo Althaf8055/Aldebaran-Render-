@@ -683,6 +683,26 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         nexus_doi_state.pop(doi, None)
         log.info(f"🧹 Cleaned up state for DOI: {doi}")
 
+async def debug_connector_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Debug handler to see all messages in connector group"""
+    msg = update.message
+    if msg and msg.chat_id == CONNECTOR_GROUP:
+        log.info(f"🐛 DEBUG: Message received in connector group")
+        log.info(f"   Chat ID: {msg.chat_id}")
+        log.info(f"   Message ID: {msg.message_id}")
+        log.info(f"   Has document: {bool(msg.document)}")
+        log.info(f"   Caption: {msg.caption}")
+        log.info(f"   From: {msg.from_user.username if msg.from_user else 'None'}")
+
+# Register it in startup():
+ptb_app.add_handler(
+    MessageHandler(
+        filters.Chat(CONNECTOR_GROUP),
+        debug_connector_messages
+    )
+)
+log.info(f"✅ Debug handler registered for connector group")
+
 # =============================================
 # DELETION & EDIT DETECTION
 # =============================================
@@ -818,14 +838,15 @@ async def startup():
 
     # 2. Register PTB Handlers
     # Register Connector Handler UNCONDITIONALLY if Group ID exists
+    # In the startup() function, replace the connector handler registration:
     if CONNECTOR_GROUP:
-        ptb_app.add_handler(
-            MessageHandler(
-                filters.Document.ALL & filters.Chat(CONNECTOR_GROUP),
-                connector_handler
-            )
+        handler = MessageHandler(
+            filters.Document.ALL & filters.Chat(CONNECTOR_GROUP),
+            connector_handler
         )
+        ptb_app.add_handler(handler)
         log.info(f"✅ Connector handler registered for Group ID: {CONNECTOR_GROUP}")
+        log.info(f"   Handler filters: Document.ALL & Chat({CONNECTOR_GROUP})")
     else:
         log.error("❌ CONNECTOR_GROUP ID is missing! Handler not registered.")
 
