@@ -266,7 +266,7 @@ async def nexus_worker(bot_app):
             log.info(f"🔍 Processing DOI via Nexus: {doi}")
             
             # Store in state
-            nexus_doi_state[doi] = {
+            nexus_doi_state[doi.lower()] = {
                 'src_chat': src_chat,
                 'src_msg_id': src_msg_id,
                 'timestamp': time.time(),
@@ -595,6 +595,12 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
         
         log.info(f"📥 Queued DOI for Nexus processing: {doi}")
 
+# Also update nexus_worker to normalize DOI when storing in state:
+# Around line 223, change:
+#     nexus_doi_state[doi] = {
+# To:
+#     nexus_doi_state[doi.lower()] = {
+
 async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle PDF documents in connector group and forward to source groups"""
     msg = update.message
@@ -614,12 +620,15 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     log.info(f"✅ Extracted DOI from caption: {doi}")
     
-    if doi not in nexus_doi_state:
+    # Normalize DOI for comparison (lowercase)
+    doi_normalized = doi.lower()
+    
+    if doi_normalized not in nexus_doi_state:
         log.info(f"⚠️ No matching DOI state found for: {doi}")
         log.info(f"📊 Available DOIs in state: {list(nexus_doi_state.keys())}")
         return
     
-    state = nexus_doi_state[doi]
+    state = nexus_doi_state[doi_normalized]
     src_chat = state['src_chat']
     src_msg_id = state['src_msg_id']
     
@@ -634,21 +643,30 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg_check = await tg.get_messages(src_chat, ids=src_msg_id)
             if not msg_check:
                 log.info(f"⚠️ Message {src_msg_id} no longer exists")
-                nexus_doi_state.pop(doi, None)
+                nexus_doi_state.pop(doi_normalized, None)
                 return
             
-            # Verify DOI hasn't changed
+            # Verify DOI still exists in the message (allow edits as long as DOI is present)
             current_doi = valid_doi_message(msg_check.text)
-            if current_doi != doi:
-                log.info(f"⚠️ Message {src_msg_id} DOI changed from {doi} to {current_doi}")
-                nexus_doi_state.pop(doi, None)
+            if not current_doi:
+                log.info(f"⚠️ Message {src_msg_id} no longer contains a valid DOI")
+                nexus_doi_state.pop(doi_normalized, None)
                 return
             
-            log.info(f"✅ Message {src_msg_id} verified successfully")
+            # Normalize for comparison
+            current_doi_normalized = current_doi.lower()
+            
+            # Check if DOI changed
+            if current_doi_normalized != doi_normalized:
+                log.info(f"⚠️ Message {src_msg_id} DOI changed from {doi} to {current_doi}")
+                nexus_doi_state.pop(doi_normalized, None)
+                return
+            
+            log.info(f"✅ Message {src_msg_id} verified successfully - DOI remains: {current_doi}")
             
         except Exception as verify_error:
             log.error(f"❌ Error verifying message: {verify_error}")
-            nexus_doi_state.pop(doi, None)
+            nexus_doi_state.pop(doi_normalized, None)
             return
         
         # Send PDF to source group as reply
@@ -675,7 +693,7 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.info(f"✅ Complete: PDF sent for DOI {doi} via Nexus")
         
         # Clean up state
-        nexus_doi_state.pop(doi, None)
+        nexus_doi_state.pop(doi_normalized, None)
     
     except BadRequest as e:
         error_msg = str(e).lower()
@@ -698,7 +716,7 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             log.error(f"❌ Other BadRequest error: {error_msg}")
         
-        nexus_doi_state.pop(doi, None)
+        nexus_doi_state.pop(doi_normalized, None)
     
     except Exception as e:
         log.error(f"❌ Unexpected error forwarding PDF to source group: {e}", exc_info=True)
@@ -711,7 +729,7 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as reaction_error:
             log.error(f"❌ Could not set error reaction: {reaction_error}")
         
-        nexus_doi_state.pop(doi, None)
+        nexus_doi_state.pop(doi_normalized, None)
 
 # =============================================
 # DELETION & EDIT DETECTION
