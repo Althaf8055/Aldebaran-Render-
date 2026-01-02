@@ -804,11 +804,23 @@ async def webhook(request: Request):
     """Handle incoming webhook updates"""
     try:
         data = await request.json()
+        
+        # Debug: Log ALL incoming updates
+        log.info(f"📨 Webhook received update")
+        if "message" in data:
+            msg = data["message"]
+            chat_id = msg.get("chat", {}).get("id")
+            msg_id = msg.get("message_id")
+            has_doc = "document" in msg
+            log.info(f"   Message from chat {chat_id}, msg_id: {msg_id}, has_document: {has_doc}")
+            if chat_id == CONNECTOR_GROUP:
+                log.info(f"   ✅ THIS IS FROM CONNECTOR GROUP!")
+        
         update = Update.de_json(data, ptb_app.bot)
         await ptb_app.process_update(update)
         return {"ok": True}
     except Exception as e:
-        log.error(f"❌ Webhook error: {e}")
+        log.error(f"❌ Webhook error: {e}", exc_info=True)
         return {"ok": False}
 
 @app.get("/")
@@ -826,45 +838,48 @@ async def startup():
     ptb_app = ApplicationBuilder().token(BOT_TOKEN).build()
     bot_application = ptb_app
 
-    # 2. Check if bot is member of connector group
+    # 2. Check bot membership
     if CONNECTOR_GROUP:
         try:
             bot_member = await ptb_app.bot.get_chat_member(CONNECTOR_GROUP, ptb_app.bot.id)
             log.info(f"✅ Bot is member of connector group")
             log.info(f"   Bot status: {bot_member.status}")
+            log.info(f"   Bot ID: {ptb_app.bot.id}")
             
             chat_info = await ptb_app.bot.get_chat(CONNECTOR_GROUP)
             log.info(f"   Group title: {chat_info.title}")
             log.info(f"   Group type: {chat_info.type}")
+            
+            # CRITICAL: Check if group allows bots to receive messages
+            if chat_info.type in ["group", "supergroup"]:
+                log.info(f"   ✅ Group type supports bot messages")
+            else:
+                log.warning(f"   ⚠️ Unusual group type: {chat_info.type}")
+                
         except Exception as e:
-            log.error(f"❌ CRITICAL: Bot is NOT a member of connector group {CONNECTOR_GROUP}: {e}")
-            log.error("   ACTION REQUIRED: Add the bot to the connector group with these steps:")
-            log.error("   1. Go to the connector group in Telegram")
-            log.error("   2. Add your bot as a member")
-            log.error("   3. Make sure the bot has permission to read messages")
-            log.error("   4. Restart the application")
+            log.error(f"❌ CRITICAL: Bot is NOT a member of connector group: {e}")
+            log.error(f"   Please add bot (ID: {ptb_app.bot.id}) to group {CONNECTOR_GROUP}")
+            # Don't return - continue startup to see other errors
 
-    # 3. Register PTB Handlers
+    # 3. Register handlers (IMPORTANT: Order matters!)
     if CONNECTOR_GROUP:
-        # Register connector handler FIRST (specific filter)
+        # Connector handler - most specific first
         ptb_app.add_handler(
             MessageHandler(
                 filters.Document.ALL & filters.Chat(CONNECTOR_GROUP),
                 connector_handler
             )
         )
-        log.info(f"✅ Connector handler registered for Group ID: {CONNECTOR_GROUP}")
+        log.info(f"✅ Connector handler registered")
         
-        # Register debug handler (general filter - AFTER specific handler)
+        # Debug handler - catch all messages from connector group
         ptb_app.add_handler(
             MessageHandler(
-                filters.Chat(CONNECTOR_GROUP),
+                filters.Chat(CONNECTOR_GROUP) & ~filters.COMMAND,
                 debug_connector_messages
             )
         )
-        log.info(f"✅ Debug handler registered for connector group")
-    else:
-        log.error("❌ CONNECTOR_GROUP ID is missing! Handler not registered.")
+        log.info(f"✅ Debug handler registered")
 
     # Register other handlers
     ptb_app.add_handler(CommandHandler("react", handle_react_command))
@@ -875,38 +890,46 @@ async def startup():
     ptb_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Chat(SOURCE_GROUP_ID), handle_doi_request))
     ptb_app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, handle_message_edited))
 
-    # Rest of startup code...
-    # 3. Initialize Telethon (Nexus Fallback)
+    # 4. Initialize Telethon
     if API_ID and API_HASH and TELETHON_SESSION and NEXUS_BOT and CONNECTOR_GROUP:
         try:
             tg = TelegramClient(StringSession(TELETHON_SESSION), API_ID, API_HASH)
             await tg.start()
             log.info("✅ Telethon client started")
 
-            # Resolve Nexus bot entity
             nexus_entity = await get_nexus_bot_entity()
             if not nexus_entity:
-                log.error("❌ Failed to resolve Nexus bot entity - Fallback disabled")
+                log.error("❌ Failed to resolve Nexus bot entity")
             else:
-                log.info(f"✅ Nexus bot entity resolved: ID={nexus_entity.id}")
+                log.info(f"✅ Nexus bot resolved: ID={nexus_entity.id}")
                 asyncio.create_task(nexus_worker(ptb_app))
                 asyncio.create_task(cleanup_old_nexus_state())
                 log.info("✅ Nexus worker started")
         except Exception as e:
             log.error(f"❌ Telethon initialization failed: {e}")
             tg = None
-    else:
-        log.warning("⚠️ Nexus fallback variables missing - Mode: Archive Only")
-        tg = None
 
-    # 4. Start Webhook
+    # 5. Set webhook with proper configuration
     await ptb_app.initialize()
     webhook_url = f"{RENDER_URL}{WEBHOOK_PATH}"
+    
     log.info(f"🌐 Setting webhook to: {webhook_url}")
-    await ptb_app.bot.set_webhook(webhook_url)
+    
+    # IMPORTANT: Set allowed_updates to receive all message types
+    await ptb_app.bot.set_webhook(
+        url=webhook_url,
+        allowed_updates=["message", "edited_message", "callback_query"]
+    )
+    
+    # Verify webhook was set
+    webhook_info = await ptb_app.bot.get_webhook_info()
+    log.info(f"✅ Webhook info:")
+    log.info(f"   URL: {webhook_info.url}")
+    log.info(f"   Pending updates: {webhook_info.pending_update_count}")
+    log.info(f"   Allowed updates: {webhook_info.allowed_updates}")
+    
     await ptb_app.start()
-
-    log.info("✅ Bot startup sequence complete")
+    log.info("✅ Bot startup complete")
 
 @app.on_event("shutdown")
 async def shutdown():
