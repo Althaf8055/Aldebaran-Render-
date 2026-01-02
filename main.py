@@ -370,13 +370,14 @@ async def nexus_worker(bot_app):
                                             if pdf_msg.document and pdf_msg.id > msg.id:
                                                 log.info(f"✅ PDF received for DOI {doi}, forwarding to connector group")
                                                 
-                                                await tg.send_file(
+                                                # Use forward instead of send_file to avoid bandwidth
+                                                await tg.forward_messages(
                                                     CONNECTOR_GROUP,
-                                                    pdf_msg.document,
-                                                    caption=f"DOI: {doi}"
+                                                    pdf_msg.id,
+                                                    nexus_entity
                                                 )
                                                 
-                                                log.info(f"✅ PDF forwarded to connector group")
+                                                log.info(f"✅ PDF forwarded to connector group (zero bandwidth)")
                                                 log.info(f"⏳ Now waiting for connector_handler to send PDF to original group...")
                                                 
                                                 # Wait for connector handler to process and send to original group
@@ -462,16 +463,45 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg or not msg.document or msg.chat.id != CONNECTOR_GROUP:
         return
     
-    log.info(f"📄 Document received in connector group - Caption: {msg.caption}")
+    log.info(f"📄 Document received in connector group")
     log.info(f"📄 Document details - file_id: {msg.document.file_id}, mime_type: {msg.document.mime_type}")
     
-    # Check caption for DOI
-    caption = msg.caption or ""
-    doi = valid_doi_message(caption)
+    # Check if this is a forwarded message with original text
+    doi = None
     
+    # Try to get DOI from forwarded message text
+    if msg.forward_from:
+        # This is a forwarded message from a bot/user
+        log.info(f"📄 Message forwarded from: {msg.forward_from.id}")
+    
+    # Try caption first
+    if msg.caption:
+        doi = valid_doi_message(msg.caption)
+        log.info(f"📄 Caption: {msg.caption}")
+    
+    # Try text field (sometimes caption is in text for forwarded messages)
+    if not doi and msg.text:
+        doi = valid_doi_message(msg.text)
+        log.info(f"📄 Text: {msg.text}")
+    
+    # If no DOI found, try to match by looking at recent nexus_doi_state entries
     if not doi:
-        log.info(f"⚠️ No valid DOI found in caption: {caption}")
-        return
+        log.info(f"⚠️ No DOI found in caption or text, checking recent Nexus requests...")
+        # Get the most recent DOI from state (within last 60 seconds)
+        current_time = time.time()
+        recent_dois = [
+            (d, s) for d, s in nexus_doi_state.items() 
+            if current_time - s['timestamp'] < 60
+        ]
+        
+        if recent_dois:
+            # Use the oldest recent DOI (FIFO)
+            doi_normalized, state = min(recent_dois, key=lambda x: x[1]['timestamp'])
+            doi = doi_normalized
+            log.info(f"✅ Matched to recent Nexus DOI: {doi}")
+        else:
+            log.info(f"⚠️ No recent Nexus requests found")
+            return
     
     log.info(f"✅ Extracted DOI from caption: {doi}")
     
