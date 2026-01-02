@@ -361,6 +361,9 @@ async def nexus_worker(bot_app):
                                     await asyncio.sleep(3)
                                     log.info(f"✅ 3-second delay completed after button click")
                                     
+                                    # Store the button message ID to track responses after it
+                                    button_msg_id = msg.id
+                                    
                                     # NEW FEATURE: Check for download indicator (⬇️ emoji)
                                     download_indicator_found = False
                                     indicator_check_start = time.time()
@@ -369,13 +372,15 @@ async def nexus_worker(bot_app):
                                     log.info(f"🔎 Checking for download indicator (⬇️) after button click...")
                                     
                                     while time.time() - indicator_check_start < indicator_timeout:
-                                        async for indicator_msg in tg.iter_messages(nexus_entity, limit=20, min_id=msg.id):
+                                        # Get ALL messages after the button click (including edited ones)
+                                        async for indicator_msg in tg.iter_messages(nexus_entity, limit=30, min_id=button_msg_id):
                                             msg_text = indicator_msg.text or ""
                                             
                                             # Check if message contains the download emoji
                                             if "⬇️" in msg_text:
                                                 download_indicator_found = True
-                                                log.info(f"✅ Download indicator (⬇️) found! Bot will upload PDF soon.")
+                                                log.info(f"✅ Download indicator (⬇️) found in message: {msg_text[:100]}...")
+                                                log.info(f"✅ Bot will upload PDF soon.")
                                                 break
                                         
                                         if download_indicator_found:
@@ -391,7 +396,7 @@ async def nexus_worker(bot_app):
                                         
                                         while time.time() - pdf_wait_start < pdf_timeout:
                                             async for pdf_msg in tg.iter_messages(nexus_entity, limit=10):
-                                                if pdf_msg.document and pdf_msg.id > msg.id:
+                                                if pdf_msg.document and pdf_msg.id > button_msg_id:
                                                     log.info(f"✅ PDF received for DOI {doi}")
                                                     
                                                     # Mark this DOI as "pdf_ready" so connector knows which PDF to expect
