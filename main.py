@@ -352,14 +352,64 @@ async def nexus_worker(bot_app):
                                     while time.time() - pdf_wait_start < pdf_timeout:
                                         async for pdf_msg in tg.iter_messages(nexus_entity, limit=10):
                                             if pdf_msg.document and pdf_msg.id > msg.id:
-                                                log.info(f"✅ PDF received for DOI {doi}, forwarding to connector group")
+                                                log.info(f"✅ PDF received for DOI {doi}, processing...")
                                                 
-                                                await tg.send_file(
-                                                    CONNECTOR_GROUP,
-                                                    pdf_msg.document,
-                                                    caption=f"DOI: {doi}"
-                                                )
-                                                pdf_found = True
+                                                # Download the file using Telethon
+                                                log.info(f"   Downloading PDF...")
+                                                pdf_path = await tg.download_media(pdf_msg.document)
+                                                log.info(f"   Downloaded to: {pdf_path}")
+                                                
+                                                # Upload using BOT_TOKEN bot directly to source group
+                                                log.info(f"   Sending to source group {src_chat}...")
+                                                
+                                                try:
+                                                    # Send directly to source group using PTB bot
+                                                    with open(pdf_path, 'rb') as pdf_file:
+                                                        sent_msg = await bot_app.bot.send_document(
+                                                            chat_id=src_chat,
+                                                            document=pdf_file,
+                                                            caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین.",
+                                                            reply_to_message_id=src_msg_id
+                                                        )
+                                                    
+                                                    log.info(f"✅ PDF sent to source group {src_chat} for DOI {doi}")
+                                                    
+                                                    # Set success reaction
+                                                    await set_reaction(bot_app.bot, src_chat, src_msg_id, "👍")
+                                                    
+                                                    # Track for deletion
+                                                    track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
+                                                    
+                                                    pdf_found = True
+                                                    
+                                                except BadRequest as e:
+                                                    error_msg = str(e).lower()
+                                                    if "reply message not found" in error_msg:
+                                                        log.warning(f"⚠️ Original message deleted, sending without reply...")
+                                                        # Try without reply
+                                                        with open(pdf_path, 'rb') as pdf_file:
+                                                            sent_msg = await bot_app.bot.send_document(
+                                                                chat_id=src_chat,
+                                                                document=pdf_file,
+                                                                caption=f"DOI: {doi}\n\nاگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
+                                                            )
+                                                        log.info(f"✅ PDF sent without reply")
+                                                        track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
+                                                        pdf_found = True
+                                                    else:
+                                                        log.error(f"❌ Error sending PDF: {e}")
+                                                        await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
+                                                
+                                                except Exception as upload_error:
+                                                    log.error(f"❌ Error uploading PDF: {upload_error}", exc_info=True)
+                                                    await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
+                                                
+                                                finally:
+                                                    # Clean up downloaded file
+                                                    if os.path.exists(pdf_path):
+                                                        os.remove(pdf_path)
+                                                        log.info(f"   Cleaned up temporary file: {pdf_path}")
+                                                
                                                 break
                                         
                                         if pdf_found:
@@ -694,14 +744,6 @@ async def debug_connector_messages(update: Update, context: ContextTypes.DEFAULT
         log.info(f"   Caption: {msg.caption}")
         log.info(f"   From: {msg.from_user.username if msg.from_user else 'None'}")
 
-# Register it in startup():
-ptb_app.add_handler(
-    MessageHandler(
-        filters.Chat(CONNECTOR_GROUP),
-        debug_connector_messages
-    )
-)
-log.info(f"✅ Debug handler registered for connector group")
 
 # =============================================
 # DELETION & EDIT DETECTION
@@ -838,7 +880,6 @@ async def startup():
 
     # 2. Register PTB Handlers
     # Register Connector Handler UNCONDITIONALLY if Group ID exists
-    # In the startup() function, replace the connector handler registration:
     if CONNECTOR_GROUP:
         handler = MessageHandler(
             filters.Document.ALL & filters.Chat(CONNECTOR_GROUP),
@@ -847,6 +888,15 @@ async def startup():
         ptb_app.add_handler(handler)
         log.info(f"✅ Connector handler registered for Group ID: {CONNECTOR_GROUP}")
         log.info(f"   Handler filters: Document.ALL & Chat({CONNECTOR_GROUP})")
+        
+        # Add debug handler for connector group
+        ptb_app.add_handler(
+            MessageHandler(
+                filters.Chat(CONNECTOR_GROUP),
+                debug_connector_messages
+            )
+        )
+        log.info(f"✅ Debug handler registered for connector group")
     else:
         log.error("❌ CONNECTOR_GROUP ID is missing! Handler not registered.")
 
@@ -859,6 +909,7 @@ async def startup():
     ptb_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Chat(SOURCE_GROUP_ID), handle_doi_request))
     ptb_app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, handle_message_edited))
 
+    # ... rest of startup code
     # 3. Initialize Telethon (Nexus Fallback)
     if API_ID and API_HASH and TELETHON_SESSION and NEXUS_BOT and CONNECTOR_GROUP:
         try:
