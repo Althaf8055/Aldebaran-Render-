@@ -262,11 +262,12 @@ async def nexus_worker(bot_app):
             doi = request['doi']
             src_chat = request['src_chat']
             src_msg_id = request['src_msg_id']
+            doi_normalized = doi.lower()
             
-            log.info(f"🔍 Processing DOI via Nexus: {doi}")
+            log.info(f"🔍 Processing DOI via Nexus: {doi} (Queue remaining: {nexus_queue.qsize()})")
             
             # Store in state (normalized to lowercase)
-            nexus_doi_state[doi.lower()] = {
+            nexus_doi_state[doi_normalized] = {
                 'src_chat': src_chat,
                 'src_msg_id': src_msg_id,
                 'timestamp': time.time(),
@@ -291,7 +292,7 @@ async def nexus_worker(bot_app):
                 if not nexus_entity:
                     log.error("Nexus bot entity not available")
                     await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
-                    nexus_doi_state.pop(doi.lower(), None)
+                    nexus_doi_state.pop(doi_normalized, None)
                     continue
                 
                 # Initialize bot if not done yet (send /start once)
@@ -402,7 +403,7 @@ async def nexus_worker(bot_app):
                 if not pdf_found:
                     log.info(f"⏱️ Timeout waiting for PDF from Nexus for DOI {doi}")
                     await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
-                    nexus_doi_state.pop(doi.lower(), None)
+                    nexus_doi_state.pop(doi_normalized, None)
             
             except FloodWaitError as e:
                 log.warning(f"⚠️ Flood wait error: {e.seconds} seconds")
@@ -412,9 +413,13 @@ async def nexus_worker(bot_app):
             except Exception as e:
                 log.error(f"❌ Error processing DOI {doi} via Nexus: {e}", exc_info=True)
                 await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
-                nexus_doi_state.pop(doi.lower(), None)
+                nexus_doi_state.pop(doi_normalized, None)
             
             finally:
+                # Remove from active requests
+                async with processing_lock:
+                    active_doi_requests.discard(doi_normalized)
+                
                 # Final 3-second delay before processing next request
                 log.info(f"⏱️ Waiting 3 seconds before processing next request...")
                 await asyncio.sleep(3)
@@ -657,95 +662,112 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not doi:
         return
     
+    doi_normalized = doi.lower()
     original_message_id = message.message_id
     
-    # Check if DOI exists in archive
-    archive_message_id = DOI_INDEX.get(doi.lower())
-    
-    if archive_message_id:
-        # DOI found in archive - use original flow
-        log.info(f"✅ DOI found in archive: {doi}")
-        
-        # Cache the request
-        cache_message(SOURCE_GROUP_ID, original_message_id, {
-            "doi": doi,
-            "type": "doi_request",
-            "archive_message_id": archive_message_id
-        })
-        
-        # Step 1: Set reaction immediately
-        reaction_success = await set_reaction(context.bot, SOURCE_GROUP_ID, original_message_id, "👍")
-        
-        if not reaction_success:
-            log.warning(f"⚠️ Could not set reaction for message {original_message_id} - message may be deleted")
+    # Prevent duplicate processing of the same DOI
+    async with processing_lock:
+        if doi_normalized in active_doi_requests:
+            log.info(f"⏭️ DOI {doi} already being processed, skipping duplicate request")
             return
         
-        log.info(f"✅ Set reaction for DOI request: {doi}, waiting 10 seconds...")
+        # Mark this DOI as being processed
+        active_doi_requests.add(doi_normalized)
+    
+    try:
+        # Check if DOI exists in archive
+        archive_message_id = DOI_INDEX.get(doi_normalized)
         
-        # Step 2: Wait 10 seconds
-        await asyncio.sleep(10)
-        
-        # Step 3: Check if message still exists
-        try:
-            await context.bot._post(
-                "setMessageReaction",
-                data={"chat_id": SOURCE_GROUP_ID, "message_id": original_message_id, "reaction": [{"type": "emoji", "emoji": "👍"}]}
-            )
-            log.info(f"✅ Message {original_message_id} still exists after 10 seconds, sending PDF...")
-        except BadRequest as e:
-            error_msg = str(e).lower()
-            if "message not found" in error_msg or "message to react not found" in error_msg or "message_id_invalid" in error_msg:
-                log.info(f"⚠️ Message {original_message_id} was deleted during wait period - not sending PDF")
+        if archive_message_id:
+            # DOI found in archive - use original flow
+            log.info(f"✅ DOI found in archive: {doi}")
+            
+            # Cache the request
+            cache_message(SOURCE_GROUP_ID, original_message_id, {
+                "doi": doi,
+                "type": "doi_request",
+                "archive_message_id": archive_message_id
+            })
+            
+            # Step 1: Set reaction immediately
+            reaction_success = await set_reaction(context.bot, SOURCE_GROUP_ID, original_message_id, "👍")
+            
+            if not reaction_success:
+                log.warning(f"⚠️ Could not set reaction for message {original_message_id} - message may be deleted")
                 return
-            log.warning(f"⚠️ Unexpected error checking message: {e}")
-            return
-        except Exception as e:
-            log.warning(f"⚠️ Error checking if message exists: {e}")
-            return
-        
-        # Step 4: Send the PDF from archive
-        try:
-            sent_msg = await context.bot.copy_message(
-                chat_id=SOURCE_GROUP_ID,
-                from_chat_id=ARCHIVE_GROUP_ID,
-                message_id=archive_message_id,
-                reply_to_message_id=original_message_id,
-                caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
-            )
-            track_forwarded_message(original_message_id, SOURCE_GROUP_ID, sent_msg.message_id)
-            log.info(f"✅ Sent PDF from archive for DOI: {doi}")
-        except BadRequest as e:
-            if "reply message not found" in str(e).lower():
-                log.info(f"⚠️ Original message was deleted before PDF could be sent")
-            else:
+            
+            log.info(f"✅ Set reaction for DOI request: {doi}, waiting 10 seconds...")
+            
+            # Step 2: Wait 10 seconds
+            await asyncio.sleep(10)
+            
+            # Step 3: Check if message still exists
+            try:
+                await context.bot._post(
+                    "setMessageReaction",
+                    data={"chat_id": SOURCE_GROUP_ID, "message_id": original_message_id, "reaction": [{"type": "emoji", "emoji": "👍"}]}
+                )
+                log.info(f"✅ Message {original_message_id} still exists after 10 seconds, sending PDF...")
+            except BadRequest as e:
+                error_msg = str(e).lower()
+                if "message not found" in error_msg or "message to react not found" in error_msg or "message_id_invalid" in error_msg:
+                    log.info(f"⚠️ Message {original_message_id} was deleted during wait period - not sending PDF")
+                    return
+                log.warning(f"⚠️ Unexpected error checking message: {e}")
+                return
+            except Exception as e:
+                log.warning(f"⚠️ Error checking if message exists: {e}")
+                return
+            
+            # Step 4: Send the PDF from archive
+            try:
+                sent_msg = await context.bot.copy_message(
+                    chat_id=SOURCE_GROUP_ID,
+                    from_chat_id=ARCHIVE_GROUP_ID,
+                    message_id=archive_message_id,
+                    reply_to_message_id=original_message_id,
+                    caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
+                )
+                track_forwarded_message(original_message_id, SOURCE_GROUP_ID, sent_msg.message_id)
+                log.info(f"✅ Sent PDF from archive for DOI: {doi}")
+            except BadRequest as e:
+                if "reply message not found" in str(e).lower():
+                    log.info(f"⚠️ Original message was deleted before PDF could be sent")
+                else:
+                    log.error(f"❌ Error sending PDF for {doi}: {e}")
+            except Exception as e:
                 log.error(f"❌ Error sending PDF for {doi}: {e}")
-        except Exception as e:
-            log.error(f"❌ Error sending PDF for {doi}: {e}")
+        
+        else:
+            # DOI NOT found in archive - use Nexus fallback
+            log.info(f"🔍 DOI NOT found in archive: {doi} - attempting Nexus fallback")
+            
+            if not tg or not NEXUS_BOT:
+                log.warning(f"⚠️ Nexus fallback not configured, cannot fetch DOI: {doi}")
+                return
+            
+            # Cache the request
+            cache_message(SOURCE_GROUP_ID, original_message_id, {
+                "doi": doi,
+                "type": "doi_request_nexus",
+                "archive_message_id": None
+            })
+            
+            # Queue for Nexus processing (the worker will handle the 10-second wait)
+            await nexus_queue.put({
+                'doi': doi,
+                'src_chat': SOURCE_GROUP_ID,
+                'src_msg_id': original_message_id,
+                'timestamp': time.time()
+            })
+            
+            log.info(f"📥 Queued DOI for Nexus processing: {doi} (Queue size: {nexus_queue.qsize()})")
     
-    else:
-        # DOI NOT found in archive - use Nexus fallback
-        log.info(f"🔍 DOI NOT found in archive: {doi} - attempting Nexus fallback")
-        
-        if not tg or not NEXUS_BOT:
-            log.warning(f"⚠️ Nexus fallback not configured, cannot fetch DOI: {doi}")
-            return
-        
-        # Cache the request
-        cache_message(SOURCE_GROUP_ID, original_message_id, {
-            "doi": doi,
-            "type": "doi_request_nexus",
-            "archive_message_id": None
-        })
-        
-        # Queue for Nexus processing (the worker will handle the 10-second wait)
-        await nexus_queue.put({
-            'doi': doi,
-            'src_chat': SOURCE_GROUP_ID,
-            'src_msg_id': original_message_id,
-            'timestamp': time.time()
-        })
-        
-        log.info(f"📥 Queued DOI for Nexus processing: {doi}")
+    finally:
+        # Always remove from active requests when done
+        async with processing_lock:
+            active_doi_requests.discard(doi_normalized)
+        log.info(f"✅ Released DOI from active processing: {doi}")
 
 # Also update nexus_worker to normalize DOI when storing in state:
 # Around line 223, change:
