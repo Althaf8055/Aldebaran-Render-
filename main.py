@@ -363,7 +363,7 @@ async def nexus_worker(bot_app):
                                     
                                     # Wait for PDF to arrive after clicking
                                     pdf_wait_start = time.time()
-                                    pdf_timeout = 15
+                                    pdf_timeout = 40
                                     
                                     while time.time() - pdf_wait_start < pdf_timeout:
                                         async for pdf_msg in tg.iter_messages(nexus_entity, limit=10):
