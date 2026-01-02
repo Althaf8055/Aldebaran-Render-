@@ -384,29 +384,11 @@ async def nexus_worker(bot_app):
                                                 log.info(f"✅ PDF forwarded to connector group with file_id (zero bandwidth)")
                                                 log.info(f"⏳ Connector will process and send to original group...")
                                                 
-                                                # Add 3-second delay after forwarding to connector
-                                                await asyncio.sleep(3)
-                                                log.info(f"✅ 3-second delay completed after forwarding to connector")
-                                                
+                                                # DON'T wait here - connector handler will work independently
                                                 pdf_found = True
                                                 break
                                         
                                         if pdf_found:
-                                            # Wait for connector handler to complete
-                                            log.info(f"⏳ Waiting for connector_handler to send PDF to original group...")
-                                            connector_wait_start = time.time()
-                                            connector_timeout = 30
-                                            
-                                            while time.time() - connector_wait_start < connector_timeout:
-                                                # Check if DOI has been removed from state (means connector finished)
-                                                if doi_normalized not in nexus_doi_state:
-                                                    log.info(f"✅ Connector handler completed for DOI {doi}")
-                                                    break
-                                                await asyncio.sleep(0.5)
-                                            
-                                            if doi_normalized in nexus_doi_state:
-                                                log.warning(f"⏱️ Timeout waiting for connector handler for DOI {doi}")
-                                            
                                             break
                                         
                                         await asyncio.sleep(0.5)
@@ -429,6 +411,9 @@ async def nexus_worker(bot_app):
                     log.info(f"⏱️ Timeout waiting for PDF from Nexus for DOI {doi}")
                     await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
                     nexus_doi_state.pop(doi_normalized, None)
+                else:
+                    # PDF forwarded successfully - connector will handle delivery
+                    log.info(f"✅ PDF forwarded to connector for DOI {doi}")
             
             except FloodWaitError as e:
                 log.warning(f"⚠️ Flood wait error: {e.seconds} seconds")
@@ -472,25 +457,29 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     log.info(f"📄 Document received in connector group")
     log.info(f"📄 Document file_id: {msg.document.file_id}")
     
-    # For forwarded messages, we need to match by timestamp since caption won't have DOI
-    # Get the most recent DOI request (within last 60 seconds)
+    # Find the OLDEST DOI that has pdf_ready flag set and hasn't been processed yet
     doi = None
     doi_normalized = None
     state = None
     
     current_time = time.time()
-    recent_dois = [
+    
+    # Get all DOIs that are ready for PDF (pdf was forwarded to connector)
+    ready_dois = [
         (d, s) for d, s in nexus_doi_state.items() 
-        if current_time - s['timestamp'] < 60
+        if s.get('pdf_ready', False) and current_time - s.get('pdf_ready_time', 0) < 60
     ]
     
-    if recent_dois:
-        # Use the oldest recent DOI (FIFO - first in, first out)
-        doi_normalized, state = min(recent_dois, key=lambda x: x[1]['timestamp'])
+    if ready_dois:
+        # Use the oldest ready DOI (FIFO - first in, first out)
+        doi_normalized, state = min(ready_dois, key=lambda x: x[1].get('pdf_ready_time', 0))
         doi = doi_normalized
         log.info(f"✅ Matched forwarded PDF to Nexus DOI: {doi}")
+        log.info(f"📊 PDF ready time: {state.get('pdf_ready_time', 0)}, current time: {current_time}")
     else:
-        log.info(f"⚠️ No recent Nexus requests found to match this PDF")
+        log.info(f"⚠️ No ready Nexus DOI found for this PDF")
+        log.info(f"📊 Available DOIs in state: {list(nexus_doi_state.keys())}")
+        log.info(f"📊 Ready DOIs: {[d for d, s in nexus_doi_state.items() if s.get('pdf_ready', False)]}")
         return
     
     src_chat = state['src_chat']
@@ -596,7 +585,6 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.error(f"❌ Could not set error reaction: {reaction_error}")
         
         nexus_doi_state.pop(doi_normalized, None)
-
 async def cleanup_old_nexus_state():
     """Periodically clean up old DOI states (older than 5 minutes)"""
     while True:
