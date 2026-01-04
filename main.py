@@ -54,7 +54,7 @@ FORWARDED_MESSAGES = {}  # {original_msg_id: [list of forwarded message details]
 MESSAGE_CACHE = {}  # {(chat_id, msg_id): message_data}
 
 # Nexus bot state
-nexus_queue = asyncio.Queue()
+nexus_queue = .Queue()
 nexus_doi_state = {}  # doi -> {'src_chat': chat_id, 'src_msg_id': msg_id, 'timestamp': time, 'request_type': 'nexus_fallback'}
 nexus_bot_entity = None
 tg = None  # Telethon client
@@ -285,7 +285,7 @@ async def nexus_worker(bot_app):
                 
                 # Wait before processing
                 log.info(f"⏱️ Waiting 10 seconds before processing DOI: {doi}")
-                await asyncio.sleep(10)
+                await .sleep(10)
                 log.info(f"✅ 10 seconds elapsed, now verifying message still exists...")
                 
                 # ============================================
@@ -890,47 +890,94 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     log.info(f"✅ Found state for DOI {doi} - src_chat: {src_chat}, src_msg_id: {src_msg_id}")
     
+    # ============================================
+    # CRITICAL FIX: Verify BEFORE sending PDF
+    # ============================================
     try:
-        # Verify message still exists using Telethon
-        log.info(f"🔍 Verifying message {src_msg_id} still exists in chat {src_chat}")
+        log.info(f"🔍 Verifying message {src_msg_id} still exists BEFORE sending PDF...")
         
+        # Method 1: Try bot API first (fast)
+        message_exists = False
         try:
-            # Use Telethon to verify the message exists
-            msg_check = await tg.get_messages(src_chat, ids=src_msg_id)
-            if not msg_check:
-                log.info(f"⚠️ Message {src_msg_id} no longer exists")
-                nexus_doi_state.pop(doi_normalized, None)
-                return
-            
-            # Verify DOI still exists in the message
-            current_doi = valid_doi_message(msg_check.text)
-            if not current_doi:
-                log.info(f"⚠️ Message {src_msg_id} no longer contains a valid DOI")
-                nexus_doi_state.pop(doi_normalized, None)
-                return
-            
-            # Normalize for comparison
-            current_doi_normalized = current_doi.lower()
-            
-            # Check if DOI changed
-            if current_doi_normalized != doi_normalized:
-                log.info(f"⚠️ Message {src_msg_id} DOI changed from {doi} to {current_doi}")
-                nexus_doi_state.pop(doi_normalized, None)
-                return
-            
-            log.info(f"✅ Message {src_msg_id} verified successfully - DOI remains: {current_doi}")
-            
-        except Exception as verify_error:
-            log.error(f"❌ Error verifying message: {verify_error}")
+            await context.bot._post(
+                "setMessageReaction",
+                data={
+                    "chat_id": src_chat,
+                    "message_id": src_msg_id,
+                    "reaction": [{"type": "emoji", "emoji": "🔍"}]
+                }
+            )
+            message_exists = True
+            log.info(f"✅ Message {src_msg_id} exists (verified via bot API)")
+        except BadRequest as e:
+            error_msg = str(e).lower()
+            if any(err in error_msg for err in ["message not found", "message to react not found", "message_id_invalid"]):
+                log.info(f"⚠️ Message {src_msg_id} was deleted (bot API detection)")
+                message_exists = False
+            else:
+                # Bot API inconclusive, try Telethon
+                log.warning(f"⚠️ Bot API inconclusive: {e}, trying Telethon...")
+                message_exists = None
+        
+        # Method 2: Use Telethon as backup/verification
+        if message_exists is None or not message_exists:
+            if tg:
+                try:
+                    log.info(f"🔍 Double-checking with Telethon...")
+                    msg_check = await tg.get_messages(src_chat, ids=src_msg_id)
+                    
+                    if not msg_check or msg_check.id != src_msg_id:
+                        log.info(f"⚠️ Message {src_msg_id} not found (Telethon)")
+                        message_exists = False
+                    else:
+                        # Verify DOI still matches
+                        current_doi = valid_doi_message(msg_check.text)
+                        if not current_doi:
+                            log.info(f"⚠️ Message {src_msg_id} no longer contains valid DOI")
+                            message_exists = False
+                        elif current_doi.lower() != doi_normalized:
+                            log.info(f"⚠️ Message {src_msg_id} DOI changed from {doi} to {current_doi}")
+                            message_exists = False
+                        else:
+                            message_exists = True
+                            log.info(f"✅ Message {src_msg_id} verified via Telethon - DOI matches: {current_doi}")
+                
+                except Exception as telethon_error:
+                    log.error(f"❌ Telethon verification failed: {telethon_error}")
+                    # If we couldn't verify with bot API and Telethon fails, assume deleted
+                    if message_exists is None:
+                        message_exists = False
+            else:
+                log.warning(f"⚠️ Telethon not available for verification")
+                # If bot API said deleted and we have no Telethon, trust bot API
+                if message_exists is None:
+                    message_exists = False
+        
+        # If message was deleted, abort sending
+        if not message_exists:
+            log.info(f"🛑 ABORTING: Message {src_msg_id} was deleted, NOT sending PDF")
             nexus_doi_state.pop(doi_normalized, None)
             return
         
-        # Send PDF to source group as reply using file_id (ZERO BANDWIDTH!)
+        log.info(f"✅ Message verified - proceeding to send PDF")
+    
+    except Exception as verify_error:
+        log.error(f"❌ Error during verification: {verify_error}")
+        # If verification fails unexpectedly, be conservative and don't send
+        log.info(f"🛑 ABORTING: Verification failed, not sending PDF to be safe")
+        nexus_doi_state.pop(doi_normalized, None)
+        return
+    # ============================================
+    # END OF FIX
+    # ============================================
+    
+    try:
+        # NOW send PDF (only if verification passed)
         log.info(f"📤 Sending PDF to chat {src_chat} as reply to message {src_msg_id} using file_id")
         
         sent_msg = await context.bot.send_document(
             chat_id=src_chat,
-            document=msg.document.file_id,  # THIS IS THE KEY - file_id = zero bandwidth!
+            document=msg.document.file_id,
             caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین.",
             reply_to_message_id=src_msg_id
         )
@@ -949,7 +996,7 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         log.info(f"✅ Complete: PDF sent for DOI {doi} via Nexus")
         
-        # Clean up state - THIS SIGNALS TO WORKER THAT WE'RE DONE
+        # Clean up state
         nexus_doi_state.pop(doi_normalized, None)
         log.info(f"✅ Removed DOI {doi} from nexus_doi_state - worker can proceed")
     
