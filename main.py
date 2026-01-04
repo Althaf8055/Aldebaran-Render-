@@ -288,7 +288,7 @@ async def nexus_worker(bot_app):
                 
                 # Wait 10 seconds before processing
                 log.info(f"⏱️ Waiting 10 seconds before processing DOI: {doi}")
-                await asyncio.sleep(10)
+                await asyncio.sleep(20)
                 log.info(f"✅ 10 seconds elapsed, proceeding with Nexus for DOI: {doi}")
                 
                 # Get Nexus bot entity
