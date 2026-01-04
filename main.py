@@ -54,7 +54,7 @@ FORWARDED_MESSAGES = {}  # {original_msg_id: [list of forwarded message details]
 MESSAGE_CACHE = {}  # {(chat_id, msg_id): message_data}
 
 # Nexus bot state
-nexus_queue = .Queue()
+nexus_queue = asyncio.Queue()
 nexus_doi_state = {}  # doi -> {'src_chat': chat_id, 'src_msg_id': msg_id, 'timestamp': time, 'request_type': 'nexus_fallback'}
 nexus_bot_entity = None
 tg = None  # Telethon client
