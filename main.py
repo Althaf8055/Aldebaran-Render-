@@ -1051,9 +1051,10 @@ async def startup():
             nexus_entity = await get_nexus_bot_entity()
             if not nexus_entity:
                 log.error("❌ Failed to resolve Nexus bot entity")
+                log.error("Bot will work in archive-only mode without Nexus fallback")
                 tg = None
             else:
-                log.info(f"✅ Nexus bot entity resolved: ID={nexus_entity.id}")
+                log.info(f"✅ Nexus bot entity resolved: ID={nexus_entity.id}, Username=@{nexus_entity.username}")
                 
                 # Start worker tasks
                 asyncio.create_task(nexus_worker(ptb_app))
@@ -1062,9 +1063,17 @@ async def startup():
 
         except Exception as e:
             log.error(f"❌ Telethon initialization failed: {e}", exc_info=True)
+            log.info("Bot will work in archive-only mode without Nexus fallback")
             tg = None
     else:
-        log.info("⚠️ Nexus fallback not configured")
+        log.info("⚠️ Nexus fallback not configured (missing required environment variables)")
+        missing = []
+        if not API_ID: missing.append("API_ID")
+        if not API_HASH: missing.append("API_HASH")
+        if not TELETHON_SESSION: missing.append("TELETHON_SESSION")
+        if not NEXUS_BOT: missing.append("NEXUS_BOT")
+        if not CONNECTOR_GROUP: missing.append("CONNECTOR_GROUP")
+        log.info(f"Missing variables: {', '.join(missing)}")
         tg = None
 
     # Now add handlers (after tg is initialized)
@@ -1116,51 +1125,10 @@ async def startup():
 
     await ptb_app.start()
 
-    # Initialize Telethon
-    if API_ID and API_HASH and TELETHON_SESSION and NEXUS_BOT and CONNECTOR_GROUP:
-        try:
-            tg = TelegramClient(
-                StringSession(TELETHON_SESSION),
-                API_ID,
-                API_HASH
-            )
-            await tg.start()
-            log.info("✅ Telethon client started")
-
-            # Resolve Nexus bot entity early (CRITICAL)
-            nexus_entity = await get_nexus_bot_entity()
-            if not nexus_entity:
-                log.error("❌ Failed to resolve Nexus bot entity")
-                log.error("Bot will work in archive-only mode without Nexus fallback")
-                tg = None
-            else:
-                log.info(f"✅ Nexus bot entity resolved: ID={nexus_entity.id}, Username=@{nexus_entity.username}")
-                
-                # Start worker tasks only if entity resolution succeeded
-                asyncio.create_task(nexus_worker(ptb_app))
-                asyncio.create_task(cleanup_old_nexus_state())
-                log.info("✅ Nexus worker and cleanup tasks started")
-
-        except Exception as e:
-            log.error(f"❌ Telethon initialization failed: {e}", exc_info=True)
-            log.info("Bot will work in archive-only mode without Nexus fallback")
-            tg = None
-    else:
-        log.info("⚠️ Nexus fallback not configured (missing required environment variables)")
-        missing = []
-        if not API_ID: missing.append("API_ID")
-        if not API_HASH: missing.append("API_HASH")
-        if not TELETHON_SESSION: missing.append("TELETHON_SESSION")
-        if not NEXUS_BOT: missing.append("NEXUS_BOT")
-        if not CONNECTOR_GROUP: missing.append("CONNECTOR_GROUP")
-        log.info(f"Missing variables: {', '.join(missing)}")
-        tg = None
-
     log.info("🚀 Enhanced webhook bot started on Render")
     log.info(f"📊 Loaded {len(DOI_INDEX)} DOIs from index")
     nexus_status = "✅ Enabled" if tg and NEXUS_BOT else "❌ Disabled"
     log.info(f"🔍 Nexus fallback: {nexus_status}")
-
 
 @app.on_event("shutdown")
 async def shutdown():
