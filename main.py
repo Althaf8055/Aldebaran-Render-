@@ -382,9 +382,18 @@ async def nexus_worker(bot_app):
                 last_seen = {}
                 
                 # Wait for response from Nexus bot
+                #
+                # IMPORTANT: we deliberately do NOT filter with min_id=sent_msg.id here.
+                # Nexus appears to reuse/edit one persistent "results" message rather than
+                # creating a fresh one per query — that message's ID can be LOWER than the
+                # DOI message we just sent, so a min_id filter would silently exclude it
+                # forever. Instead we just look at the most recent inbound messages and
+                # skip our own outgoing ones.
                 while time.time() - start_time < timeout:
                     messages = []
-                    async for msg in tg.iter_messages(nexus_entity, limit=10, min_id=sent_msg.id):
+                    async for msg in tg.iter_messages(nexus_entity, limit=10):
+                        if msg.out:
+                            continue  # skip messages we sent ourselves
                         messages.append(msg)
                     
                     for msg in reversed(messages):  # Process in chronological order
