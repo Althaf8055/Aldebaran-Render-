@@ -372,7 +372,14 @@ async def nexus_worker(bot_app):
                 
                 start_time = time.time()
                 pdf_found = False
-                timeout = 15  # slightly increased from 10s to give Nexus more room to reply
+                # Nexus appears to send an empty placeholder message immediately, then EDIT it
+                # in place with the abstract/tags/buttons once processing finishes. That edit can
+                # now take much longer than it used to (used to be ~3s, can be 30s+ now), so give
+                # it real room before giving up.
+                timeout = 60
+                # Track last-seen (text, button-signature) per message id so we only log when
+                # something actually changes, instead of spamming identical polls to the log.
+                last_seen = {}
                 
                 # Wait for response from Nexus bot
                 while time.time() - start_time < timeout:
@@ -382,12 +389,17 @@ async def nexus_worker(bot_app):
                     
                     for msg in reversed(messages):  # Process in chronological order
                         text = msg.text or ""
+                        button_sig = _describe_buttons(msg)
+                        signature = (text, button_sig)
 
-                        # DEBUG: log every message Nexus sends back so mismatches are visible in logs
-                        log.info(
-                            f"🔬 Nexus reply id={msg.id} text={text!r} "
-                            f"buttons=({_describe_buttons(msg)})"
-                        )
+                        # Only log when this message's content actually changed since last poll
+                        # (covers Nexus editing a placeholder message in place).
+                        if last_seen.get(msg.id) != signature:
+                            log.info(
+                                f"🔬 Nexus reply id={msg.id} changed — text={text[:200]!r} "
+                                f"buttons=({button_sig})"
+                            )
+                            last_seen[msg.id] = signature
                         
                         # Case: Error message
                         if "Oops! Something goes wrong" in text:
