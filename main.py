@@ -226,11 +226,12 @@ def _button_matches_pdf(button):
 async def click_button_by_keyword(message, keyword=None):
     """
     Click a button that looks like a PDF/download button.
-    Tries, in order:
-      1. Any button matching PDF_BUTTON_KEYWORDS (or the passed-in keyword, if given).
-      2. If nothing matches by keyword but the message has exactly one button total,
-         click that one as a fallback (covers UI wording changes we haven't seen yet).
-    Returns True if a button was found and clicked, False otherwise.
+    Only clicks a button whose text actually matches PDF_BUTTON_KEYWORDS (e.g. "PDF").
+    Deliberately does NOT fall back to clicking "the only button" when nothing matches —
+    Nexus builds its result message in stages (e.g. it shows a "Report broken file" button
+    before the "⬇️ PDF | size" button appears), and a naive single-button fallback ends up
+    clicking the wrong thing while the real PDF button just hasn't rendered yet.
+    Returns True if a matching button was found and clicked, False otherwise.
     Always logs what buttons were actually present, so failures are diagnosable from logs.
     """
     if not message.buttons:
@@ -241,7 +242,6 @@ async def click_button_by_keyword(message, keyword=None):
 
     keywords = [keyword] if keyword else PDF_BUTTON_KEYWORDS
 
-    # Pass 1: keyword match (case-insensitive, against any configured keyword)
     for row in message.buttons:
         for button in row:
             text_upper = (button.text or "").upper()
@@ -254,22 +254,7 @@ async def click_button_by_keyword(message, keyword=None):
                     log.error(f"❌ Error clicking button {button.text!r}: {e}")
                     return False
 
-    # Pass 2: fallback — if there's exactly one button in the whole message, click it.
-    all_buttons = [b for row in message.buttons for b in row]
-    if len(all_buttons) == 1:
-        button = all_buttons[0]
-        log.warning(
-            f"⚠️ No keyword match, but only one button present — clicking it as fallback: {button.text!r}"
-        )
-        try:
-            await button.click()
-            log.info(f"✅ Clicked button (fallback, single button): {button.text!r}")
-            return True
-        except Exception as e:
-            log.error(f"❌ Error clicking fallback button {button.text!r}: {e}")
-            return False
-
-    log.warning("⚠️ No PDF-like button matched and more than one button present — not clicking anything")
+    log.info("🔬 No PDF-like button on this message yet — will keep polling")
     return False
 
 async def verify_message_still_valid(bot, src_chat, src_msg_id, original_doi):
@@ -304,9 +289,6 @@ async def verify_message_still_valid(bot, src_chat, src_msg_id, original_doi):
 async def nexus_worker(bot_app):
     """Process DOI requests sequentially by querying Nexus bot"""
     log.info("Nexus worker started")
-    
-    # Try to initialize/start conversation with Nexus bot once
-    nexus_initialized = False
     
     while True:
         try:
@@ -349,17 +331,9 @@ async def nexus_worker(bot_app):
                     nexus_doi_state.pop(doi_normalized, None)
                     continue
                 
-                # Initialize bot if not done yet (send /start once)
-                if not nexus_initialized:
-                    try:
-                        log.info(f"Attempting to start Nexus bot")
-                        await tg.send_message(nexus_entity, '/start')
-                        log.info("✅ Sent /start to Nexus bot")
-                        await asyncio.sleep(3)  # 3-second delay after /start
-                        log.info("✅ 3-second delay completed after /start")
-                        nexus_initialized = True
-                    except Exception as e:
-                        log.warning(f"⚠️ Could not send /start to Nexus bot: {e}")
+                # NOTE: no longer sending /start before each DOI — the account only needs to
+                # have started a conversation with the Nexus bot once, ever, and re-sending
+                # /start every time just adds an extra round-trip and delay for no benefit.
                 
                 # Send DOI using entity
                 log.info(f"📤 Sending DOI to Nexus bot: {doi}")
@@ -417,17 +391,19 @@ async def nexus_worker(bot_app):
                             pdf_found = True
                             break
                         
-                        # Case: Button with PDF (broadened keyword match handled inside click_button_by_keyword)
+                        # Case: Button with PDF — only act when an actual PDF-keyword button
+                        # is present. Nexus builds this message in stages (it can show only a
+                        # "Report broken file" button before the PDF button appears a moment
+                        # later), so if we don't see a PDF-matching button yet we just keep
+                        # polling rather than giving up on this candidate message.
                         if msg.buttons:
                             has_pdf_button = any(
                                 _button_matches_pdf(button)
                                 for row in msg.buttons
                                 for button in row
                             )
-                            # Even if no keyword matches, still attempt click_button_by_keyword —
-                            # it has its own single-button fallback and will log why it declines.
-                            if has_pdf_button or len([b for row in msg.buttons for b in row]) == 1:
-                                log.info(f"📄 Candidate PDF button found for DOI {doi}, attempting click...")
+                            if has_pdf_button:
+                                log.info(f"📄 PDF button found for DOI {doi}, attempting click...")
                                 
                                 if await click_button_by_keyword(msg):
                                     log.info(f"✅ Clicked PDF button, waiting 3 seconds...")
@@ -466,7 +442,9 @@ async def nexus_worker(bot_app):
                                         if pdf_found:
                                             break
                                         
-                                        await asyncio.sleep(0.5)
+                                        # Poll every 2s instead of 0.5s to avoid tripping Telegram's
+                                        # GetHistoryRequest flood-wait limiter on this account.
+                                        await asyncio.sleep(2)
                                     
                                     if not pdf_found:
                                         log.warning(f"⏱️ Timeout waiting for PDF after button click for DOI {doi}")
@@ -476,11 +454,14 @@ async def nexus_worker(bot_app):
                                     await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
                                 
                                 break
+                            # else: no PDF button yet on this message — fall through and keep polling
                     
                     if pdf_found:
                         break
                     
-                    await asyncio.sleep(1)
+                    # Poll every 2s instead of 1s to avoid tripping Telegram's flood-wait
+                    # limiter on repeated GetHistoryRequest calls.
+                    await asyncio.sleep(2)
                 
                 if not pdf_found:
                     log.info(f"⏱️ Timeout waiting for PDF from Nexus for DOI {doi}")
