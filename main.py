@@ -201,21 +201,30 @@ async def get_nexus_bot_entity():
         
         return None
 
+def normalize_text(text):
+    """Remove emojis/punctuation, lowercase."""
+    text = re.sub(r'[^\w\s]', '', text)
+    return text.lower().strip()
+
 async def click_button_by_keyword(message, keyword):
+    """
+    Click the first button containing the keyword in its text.
+    Returns True if button was found and clicked, False otherwise.
+    """
     if not message.buttons:
         return False
 
     keyword = keyword.lower()
-
     for r, row in enumerate(message.buttons):
-        for c, button in enumerate(row):
-            if keyword in button.text.lower():
+        for c, btn in enumerate(row):
+            btn_text = normalize_text(btn.text)
+            if keyword in btn_text:
                 try:
                     await message.click(r, c)
-                    log.info(f"Clicked button: {button.text}")
+                    log.info(f"Clicked button: {btn.text}")
                     return True
                 except Exception as e:
-                    log.error(f"Error clicking '{button.text}': {e}")
+                    log.error(f"Error clicking button '{btn.text}': {e}")
                     return False
 
     return False
