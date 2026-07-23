@@ -315,12 +315,20 @@ async def nexus_worker(bot_app):
                 start_time = time.time()
                 pdf_found = False
                 timeout = 60  # give Nexus time to populate its placeholder reply
-                
+                last_debug_log = 0
+
                 # Wait for response from Nexus bot
                 while time.time() - start_time < timeout:
                     messages = []
                     async for msg in tg.iter_messages(nexus_entity, limit=10, min_id=sent_msg.id):
                         messages.append(msg)
+
+                    # Throttled debug: log the raw state of fetched messages every ~5s
+                    elapsed = time.time() - start_time
+                    if elapsed - last_debug_log >= 5:
+                        last_debug_log = elapsed
+                        log.info(f"🐛 DEBUG: t={elapsed:.1f}s fetched {len(messages)} msg(s): "
+                                  f"{[(m.id, bool(m.buttons), (m.text or '')[:60]) for m in messages]}")
 
                     for msg in reversed(messages):  # Process in chronological order
                         text = msg.text or ""
