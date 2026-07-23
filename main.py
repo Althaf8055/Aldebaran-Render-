@@ -262,9 +262,6 @@ async def nexus_worker(bot_app):
     """Process DOI requests sequentially by querying Nexus bot"""
     log.info("Nexus worker started")
     
-    # Try to initialize/start conversation with Nexus bot once
-    nexus_initialized = False
-    
     while True:
         try:
             # Get next DOI request from queue
@@ -305,18 +302,6 @@ async def nexus_worker(bot_app):
                     await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
                     nexus_doi_state.pop(doi_normalized, None)
                     continue
-                
-                # Initialize bot if not done yet (send /start once)
-                if not nexus_initialized:
-                    try:
-                        log.info(f"Attempting to start Nexus bot")
-                        await tg.send_message(nexus_entity, '/start')
-                        log.info("✅ Sent /start to Nexus bot")
-                        await asyncio.sleep(3)  # 3-second delay after /start
-                        log.info("✅ 3-second delay completed after /start")
-                        nexus_initialized = True
-                    except Exception as e:
-                        log.warning(f"⚠️ Could not send /start to Nexus bot: {e}")
                 
                 # Send DOI using entity
                 log.info(f"📤 Sending DOI to Nexus bot: {doi}")
