@@ -202,24 +202,22 @@ async def get_nexus_bot_entity():
         return None
 
 async def click_button_by_keyword(message, keyword):
-    """
-    Click a button that contains the keyword in its text.
-    Returns True if button was found and clicked, False otherwise.
-    """
     if not message.buttons:
         return False
-    
-    for row in message.buttons:
-        for button in row:
-            if keyword.upper() in button.text.upper():
+
+    keyword = keyword.lower()
+
+    for r, row in enumerate(message.buttons):
+        for c, button in enumerate(row):
+            if keyword in button.text.lower():
                 try:
-                    await button.click()
+                    await message.click(r, c)
                     log.info(f"Clicked button: {button.text}")
                     return True
                 except Exception as e:
-                    log.error(f"Error clicking button '{button.text}': {e}")
+                    log.error(f"Error clicking '{button.text}': {e}")
                     return False
-    
+
     return False
 
 async def verify_message_still_valid(bot, src_chat, src_msg_id, original_doi):
