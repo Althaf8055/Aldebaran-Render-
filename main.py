@@ -203,27 +203,31 @@ async def get_nexus_bot_entity():
 
 async def click_button_by_keyword(message, keyword):
     """
-    Click a button that contains the keyword in its text.
-    Returns True if button was found and clicked, False otherwise.
+    Click a button that contains the keyword in its text with maximum logging.
     """
     if not message.buttons:
         return False
     
     keyword_lower = keyword.lower()
+    log.info(f"🐛 DEBUG: Scanning {len(message.buttons)} rows of buttons for '{keyword_lower}'...")
     
-    for row in message.buttons:
-        for button in row:
-            # Simple, foolproof substring match (handles emojis naturally)
-            if keyword_lower in button.text.lower():
+    for r, row in enumerate(message.buttons):
+        for c, button in enumerate(row):
+            btn_text = button.text.lower()
+            log.info(f"🐛 DEBUG: Found button [{r},{c}] with text: '{button.text}'")
+            
+            if keyword_lower in btn_text:
                 try:
-                    # Telethon's native button.click() is the most reliable for inline callbacks
-                    await button.click()
-                    log.info(f"✅ Clicked button: {button.text}")
+                    log.info(f"🐛 DEBUG: Keyword match! Attempting to click [{r},{c}]...")
+                    # message.click(r, c) is the most robust way to trigger inline callbacks in Telethon
+                    await message.click(r, c)
+                    log.info(f"✅ Successfully executed click on: {button.text}")
                     return True
                 except Exception as e:
-                    log.error(f"❌ Error clicking button '{button.text}': {e}")
+                    log.error(f"❌ Error clicking button [{r},{c}]: {e}")
                     return False
                     
+    log.info("🐛 DEBUG: Keyword not found in any buttons.")
     return False
 
 async def verify_message_still_valid(bot, src_chat, src_msg_id, original_doi):
@@ -330,10 +334,14 @@ async def nexus_worker(bot_app):
                 
                 # Wait for response from Nexus bot
                 while time.time() - start_time < timeout:
-                    # Fetch latest messages since we sent the DOI
-                    messages = await tg.get_messages(nexus_entity, limit=5, min_id=sent_msg.id)
+                    # Fetch the absolute latest 3 messages in the chat
+                    messages = await tg.get_messages(nexus_entity, limit=3)
                     
                     for msg in messages:
+                        # Only process messages that arrived AFTER we sent our DOI
+                        if msg.id <= sent_msg.id:
+                            continue
+                            
                         text = msg.text or ""
                         
                         if "Oops! Something goes wrong" in text:
@@ -343,24 +351,25 @@ async def nexus_worker(bot_app):
                             break
                         
                         if msg.buttons:
-                            log.info(f"🔎 Detected buttons on message {msg.id}")
+                            log.info(f"🔎 DEBUG: Detected new message (ID: {msg.id}) with buttons!")
                             
                             if await click_button_by_keyword(msg, "pdf"):
-                                log.info(f"✅ PDF button clicked, waiting for file...")
+                                log.info(f"✅ PDF button clicked, waiting 120s for file to arrive...")
                                 
                                 # Wait for PDF document to arrive
                                 pdf_wait_start = time.time()
-                                while time.time() - pdf_wait_start < 120: # 2-minute timeout for file
-                                    # Fetch newly arrived documents
-                                    async for pdf_msg in tg.iter_messages(nexus_entity, limit=5):
+                                while time.time() - pdf_wait_start < 120:
+                                    # Check latest messages for a document
+                                    async for pdf_msg in tg.iter_messages(nexus_entity, limit=3):
+                                        # File must be newer than the message with the buttons
                                         if pdf_msg.document and pdf_msg.id > msg.id:
-                                            log.info(f"✅ PDF document received!")
+                                            log.info(f"✅ PDF document received! (Msg ID: {pdf_msg.id})")
                                             nexus_doi_state[doi_normalized]['pdf_ready'] = True
                                             nexus_doi_state[doi_normalized]['pdf_ready_time'] = time.time()
                                             
                                             # Forward to connector group
                                             await tg.forward_messages(CONNECTOR_GROUP, pdf_msg.id, nexus_entity)
-                                            log.info(f"✅ PDF forwarded to connector group.")
+                                            log.info(f"✅ PDF successfully forwarded to connector group.")
                                             
                                             pdf_found = True
                                             break
