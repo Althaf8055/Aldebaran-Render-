@@ -314,25 +314,13 @@ async def nexus_worker(bot_app):
                 
                 start_time = time.time()
                 pdf_found = False
-                timeout = 10  # 10 seconds timeout
+                timeout = 60  # give Nexus time to populate its placeholder reply
                 
                 # Wait for response from Nexus bot
-                log.info(f"🐛 DEBUG: sent_msg.id={sent_msg.id}, polling with min_id filter")
                 while time.time() - start_time < timeout:
                     messages = []
                     async for msg in tg.iter_messages(nexus_entity, limit=10, min_id=sent_msg.id):
                         messages.append(msg)
-
-                    # Also fetch WITHOUT the min_id filter so we can see if Nexus's
-                    # reply is being excluded because it's an edit of an older message
-                    all_recent = []
-                    async for msg in tg.iter_messages(nexus_entity, limit=10):
-                        all_recent.append(msg)
-
-                    log.info(f"🐛 DEBUG: min_id-filtered fetch returned {len(messages)} msg(s): "
-                              f"{[(m.id, bool(m.buttons), (m.text or '')[:40]) for m in messages]}")
-                    log.info(f"🐛 DEBUG: unfiltered fetch returned {len(all_recent)} msg(s): "
-                              f"{[(m.id, bool(m.buttons), (m.text or '')[:40]) for m in all_recent]}")
 
                     for msg in reversed(messages):  # Process in chronological order
                         text = msg.text or ""
