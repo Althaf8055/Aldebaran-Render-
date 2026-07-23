@@ -65,11 +65,6 @@ bot_application = None
 processing_lock = None  # Will be initialized in startup
 active_doi_requests = set()  # Track DOIs currently being processed
 nexus_processing_complete = None  # Will be initialized in startup - signals when Nexus finishes
-
-# Keywords that indicate a "download the PDF" button, in case Nexus changes wording/emoji.
-# NOTE: keep this list updated if Nexus changes its UI again.
-PDF_BUTTON_KEYWORDS = ["PDF", "DOWNLOAD", "DOWNLOAD PDF", "دانلود"]
-
 # =============================================
 # LOAD DOI INDEX
 # =============================================
@@ -206,55 +201,25 @@ async def get_nexus_bot_entity():
         
         return None
 
-def _describe_buttons(message):
-    """Build a human-readable description of every button on a message, for debugging."""
-    if not message.buttons:
-        return "no buttons"
-    rows_desc = []
-    for r_idx, row in enumerate(message.buttons):
-        for b_idx, button in enumerate(row):
-            # Telethon button objects vary (KeyboardButtonCallback, KeyboardButtonUrl, etc.)
-            btn_type = type(getattr(button, "button", button)).__name__
-            rows_desc.append(f"[{r_idx}][{b_idx}] type={btn_type} text={button.text!r}")
-    return " | ".join(rows_desc)
-
-def _button_matches_pdf(button):
-    """Return True if a button's text looks like a 'download PDF' button."""
-    text_upper = (button.text or "").upper()
-    return any(keyword.upper() in text_upper for keyword in PDF_BUTTON_KEYWORDS)
-
-async def click_button_by_keyword(message, keyword=None):
+async def click_button_by_keyword(message, keyword):
     """
-    Click a button that looks like a PDF/download button.
-    Only clicks a button whose text actually matches PDF_BUTTON_KEYWORDS (e.g. "PDF").
-    Deliberately does NOT fall back to clicking "the only button" when nothing matches —
-    Nexus builds its result message in stages (e.g. it shows a "Report broken file" button
-    before the "⬇️ PDF | size" button appears), and a naive single-button fallback ends up
-    clicking the wrong thing while the real PDF button just hasn't rendered yet.
-    Returns True if a matching button was found and clicked, False otherwise.
-    Always logs what buttons were actually present, so failures are diagnosable from logs.
+    Click a button that contains the keyword in its text.
+    Returns True if button was found and clicked, False otherwise.
     """
     if not message.buttons:
-        log.info("🔬 No buttons on Nexus message")
         return False
-
-    log.info(f"🔬 Nexus message buttons: {_describe_buttons(message)}")
-
-    keywords = [keyword] if keyword else PDF_BUTTON_KEYWORDS
-
+    
     for row in message.buttons:
         for button in row:
-            text_upper = (button.text or "").upper()
-            if any(kw.upper() in text_upper for kw in keywords):
+            if keyword.upper() in button.text.upper():
                 try:
                     await button.click()
-                    log.info(f"✅ Clicked button (keyword match): {button.text!r}")
+                    log.info(f"Clicked button: {button.text}")
                     return True
                 except Exception as e:
-                    log.error(f"❌ Error clicking button {button.text!r}: {e}")
+                    log.error(f"Error clicking button '{button.text}': {e}")
                     return False
-
-    log.info("🔬 No PDF-like button on this message yet — will keep polling")
+    
     return False
 
 async def verify_message_still_valid(bot, src_chat, src_msg_id, original_doi):
@@ -289,6 +254,9 @@ async def verify_message_still_valid(bot, src_chat, src_msg_id, original_doi):
 async def nexus_worker(bot_app):
     """Process DOI requests sequentially by querying Nexus bot"""
     log.info("Nexus worker started")
+    
+    # Try to initialize/start conversation with Nexus bot once
+    nexus_initialized = False
     
     while True:
         try:
@@ -331,9 +299,17 @@ async def nexus_worker(bot_app):
                     nexus_doi_state.pop(doi_normalized, None)
                     continue
                 
-                # NOTE: no longer sending /start before each DOI — the account only needs to
-                # have started a conversation with the Nexus bot once, ever, and re-sending
-                # /start every time just adds an extra round-trip and delay for no benefit.
+                # Initialize bot if not done yet (send /start once)
+                if not nexus_initialized:
+                    try:
+                        log.info(f"Attempting to start Nexus bot")
+                        await tg.send_message(nexus_entity, '/start')
+                        log.info("✅ Sent /start to Nexus bot")
+                        await asyncio.sleep(3)  # 3-second delay after /start
+                        log.info("✅ 3-second delay completed after /start")
+                        nexus_initialized = True
+                    except Exception as e:
+                        log.warning(f"⚠️ Could not send /start to Nexus bot: {e}")
                 
                 # Send DOI using entity
                 log.info(f"📤 Sending DOI to Nexus bot: {doi}")
@@ -346,43 +322,16 @@ async def nexus_worker(bot_app):
                 
                 start_time = time.time()
                 pdf_found = False
-                # Nexus appears to send an empty placeholder message immediately, then EDIT it
-                # in place with the abstract/tags/buttons once processing finishes. That edit can
-                # now take much longer than it used to (used to be ~3s, can be 30s+ now), so give
-                # it real room before giving up.
-                timeout = 60
-                # Track last-seen (text, button-signature) per message id so we only log when
-                # something actually changes, instead of spamming identical polls to the log.
-                last_seen = {}
+                timeout = 10  # 10 seconds timeout
                 
                 # Wait for response from Nexus bot
-                #
-                # IMPORTANT: we deliberately do NOT filter with min_id=sent_msg.id here.
-                # Nexus appears to reuse/edit one persistent "results" message rather than
-                # creating a fresh one per query — that message's ID can be LOWER than the
-                # DOI message we just sent, so a min_id filter would silently exclude it
-                # forever. Instead we just look at the most recent inbound messages and
-                # skip our own outgoing ones.
                 while time.time() - start_time < timeout:
                     messages = []
-                    async for msg in tg.iter_messages(nexus_entity, limit=10):
-                        if msg.out:
-                            continue  # skip messages we sent ourselves
+                    async for msg in tg.iter_messages(nexus_entity, limit=10, min_id=sent_msg.id):
                         messages.append(msg)
                     
                     for msg in reversed(messages):  # Process in chronological order
                         text = msg.text or ""
-                        button_sig = _describe_buttons(msg)
-                        signature = (text, button_sig)
-
-                        # Only log when this message's content actually changed since last poll
-                        # (covers Nexus editing a placeholder message in place).
-                        if last_seen.get(msg.id) != signature:
-                            log.info(
-                                f"🔬 Nexus reply id={msg.id} changed — text={text[:200]!r} "
-                                f"buttons=({button_sig})"
-                            )
-                            last_seen[msg.id] = signature
                         
                         # Case: Error message
                         if "Oops! Something goes wrong" in text:
@@ -391,21 +340,21 @@ async def nexus_worker(bot_app):
                             pdf_found = True
                             break
                         
-                        # Case: Button with PDF — only act when an actual PDF-keyword button
-                        # is present. Nexus builds this message in stages (it can show only a
-                        # "Report broken file" button before the PDF button appears a moment
-                        # later), so if we don't see a PDF-matching button yet we just keep
-                        # polling rather than giving up on this candidate message.
+                        # Case: Button with PDF
                         if msg.buttons:
-                            has_pdf_button = any(
-                                _button_matches_pdf(button)
-                                for row in msg.buttons
-                                for button in row
-                            )
+                            has_pdf_button = False
+                            for row in msg.buttons:
+                                for btn in row:
+                                    if "PDF" in btn.text.upper():
+                                        has_pdf_button = True
+                                        break
+                                if has_pdf_button:
+                                    break
+                            
                             if has_pdf_button:
-                                log.info(f"📄 PDF button found for DOI {doi}, attempting click...")
+                                log.info(f"📄 PDF button found for DOI {doi}, clicking...")
                                 
-                                if await click_button_by_keyword(msg):
+                                if await click_button_by_keyword(msg, "PDF"):
                                     log.info(f"✅ Clicked PDF button, waiting 3 seconds...")
                                     
                                     # 3-second delay after clicking button
@@ -442,9 +391,7 @@ async def nexus_worker(bot_app):
                                         if pdf_found:
                                             break
                                         
-                                        # Poll every 2s instead of 0.5s to avoid tripping Telegram's
-                                        # GetHistoryRequest flood-wait limiter on this account.
-                                        await asyncio.sleep(2)
+                                        await asyncio.sleep(0.5)
                                     
                                     if not pdf_found:
                                         log.warning(f"⏱️ Timeout waiting for PDF after button click for DOI {doi}")
@@ -454,14 +401,11 @@ async def nexus_worker(bot_app):
                                     await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
                                 
                                 break
-                            # else: no PDF button yet on this message — fall through and keep polling
                     
                     if pdf_found:
                         break
                     
-                    # Poll every 2s instead of 1s to avoid tripping Telegram's flood-wait
-                    # limiter on repeated GetHistoryRequest calls.
-                    await asyncio.sleep(2)
+                    await asyncio.sleep(1)
                 
                 if not pdf_found:
                     log.info(f"⏱️ Timeout waiting for PDF from Nexus for DOI {doi}")
@@ -859,6 +803,144 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 active_doi_requests.discard(doi_normalized)
             log.info(f"✅ Released DOI from active processing (archive): {doi}")
 
+async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle PDF documents in connector group and forward to source groups"""
+    msg = update.message
+    if not msg or not msg.document or msg.chat.id != CONNECTOR_GROUP:
+        return
+    
+    log.info(f"📄 Document received in connector group")
+    log.info(f"📄 Document file_id: {msg.document.file_id}")
+    
+    # Find the OLDEST DOI that has pdf_ready flag set and hasn't been processed yet
+    doi = None
+    doi_normalized = None
+    state = None
+    
+    current_time = time.time()
+    
+    # Get all DOIs that are ready for PDF (pdf was forwarded to connector)
+    ready_dois = [
+        (d, s) for d, s in nexus_doi_state.items() 
+        if s.get('pdf_ready', False) and current_time - s.get('pdf_ready_time', 0) < 60
+    ]
+    
+    if ready_dois:
+        # Use the oldest ready DOI (FIFO - first in, first out)
+        doi_normalized, state = min(ready_dois, key=lambda x: x[1].get('pdf_ready_time', 0))
+        doi = doi_normalized
+        log.info(f"✅ Matched forwarded PDF to Nexus DOI: {doi}")
+        log.info(f"📊 PDF ready time: {state.get('pdf_ready_time', 0)}, current time: {current_time}")
+    else:
+        log.info(f"⚠️ No ready Nexus DOI found for this PDF")
+        log.info(f"📊 Available DOIs in state: {list(nexus_doi_state.keys())}")
+        log.info(f"📊 Ready DOIs: {[d for d, s in nexus_doi_state.items() if s.get('pdf_ready', False)]}")
+        return
+    
+    src_chat = state['src_chat']
+    src_msg_id = state['src_msg_id']
+    
+    log.info(f"✅ Found state for DOI {doi} - src_chat: {src_chat}, src_msg_id: {src_msg_id}")
+    
+    try:
+        # Verify message still exists using Telethon
+        log.info(f"🔍 Verifying message {src_msg_id} still exists in chat {src_chat}")
+        
+        try:
+            # Use Telethon to verify the message exists
+            msg_check = await tg.get_messages(src_chat, ids=src_msg_id)
+            if not msg_check:
+                log.info(f"⚠️ Message {src_msg_id} no longer exists")
+                nexus_doi_state.pop(doi_normalized, None)
+                return
+            
+            # Verify DOI still exists in the message
+            current_doi = valid_doi_message(msg_check.text)
+            if not current_doi:
+                log.info(f"⚠️ Message {src_msg_id} no longer contains a valid DOI")
+                nexus_doi_state.pop(doi_normalized, None)
+                return
+            
+            # Normalize for comparison
+            current_doi_normalized = current_doi.lower()
+            
+            # Check if DOI changed
+            if current_doi_normalized != doi_normalized:
+                log.info(f"⚠️ Message {src_msg_id} DOI changed from {doi} to {current_doi}")
+                nexus_doi_state.pop(doi_normalized, None)
+                return
+            
+            log.info(f"✅ Message {src_msg_id} verified successfully - DOI remains: {current_doi}")
+            
+        except Exception as verify_error:
+            log.error(f"❌ Error verifying message: {verify_error}")
+            nexus_doi_state.pop(doi_normalized, None)
+            return
+        
+        # Send PDF to source group as reply using file_id (ZERO BANDWIDTH!)
+        log.info(f"📤 Sending PDF to chat {src_chat} as reply to message {src_msg_id} using file_id")
+        
+        sent_msg = await context.bot.send_document(
+            chat_id=src_chat,
+            document=msg.document.file_id,  # THIS IS THE KEY - file_id = zero bandwidth!
+            caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین.",
+            reply_to_message_id=src_msg_id
+        )
+        
+        log.info(f"✅ PDF successfully sent to source group {src_chat} using file_id (ZERO BANDWIDTH)")
+        log.info(f"✅ Sent message_id: {sent_msg.message_id}")
+        
+        # Update reaction to thumbs up (success)
+        reaction_result = await set_reaction(context.bot, src_chat, src_msg_id, "👍")
+        if reaction_result:
+            log.info(f"✅ Set 👍 reaction for message {src_msg_id}")
+        else:
+            log.info(f"⚠️ Could not set 👍 reaction (group may not support reactions)")
+        
+        track_forwarded_message(src_msg_id, src_chat, sent_msg.message_id)
+        
+        log.info(f"✅ Complete: PDF sent for DOI {doi} via Nexus")
+        
+        # Clean up state - THIS SIGNALS TO WORKER THAT WE'RE DONE
+        nexus_doi_state.pop(doi_normalized, None)
+        log.info(f"✅ Removed DOI {doi} from nexus_doi_state - worker can proceed")
+    
+    except BadRequest as e:
+        error_msg = str(e).lower()
+        log.error(f"❌ BadRequest error forwarding PDF: {e}")
+        log.error(f"❌ Error details - src_chat: {src_chat}, src_msg_id: {src_msg_id}, file_id: {msg.document.file_id}")
+        
+        if "reply message not found" in error_msg or "message to reply not found" in error_msg:
+            log.info(f"⚠️ Original message {src_msg_id} was deleted before PDF could be sent")
+            # Try sending without reply
+            try:
+                log.info(f"🔄 Attempting to send without reply...")
+                sent_msg = await context.bot.send_document(
+                    chat_id=src_chat,
+                    document=msg.document.file_id,
+                    caption=f"DOI: {doi}\n\nاگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
+                )
+                log.info(f"✅ PDF sent without reply - message_id: {sent_msg.message_id}")
+            except Exception as retry_error:
+                log.error(f"❌ Failed to send even without reply: {retry_error}")
+        else:
+            log.error(f"❌ Other BadRequest error: {error_msg}")
+        
+        nexus_doi_state.pop(doi_normalized, None)
+    
+    except Exception as e:
+        log.error(f"❌ Unexpected error forwarding PDF to source group: {e}", exc_info=True)
+        log.error(f"❌ Error type: {type(e).__name__}")
+        log.error(f"❌ Error details - src_chat: {src_chat}, src_msg_id: {src_msg_id}, doi: {doi}")
+        
+        # Try to set error reaction
+        try:
+            await set_reaction(context.bot, src_chat, src_msg_id, "❌")
+        except Exception as reaction_error:
+            log.error(f"❌ Could not set error reaction: {reaction_error}")
+        
+        nexus_doi_state.pop(doi_normalized, None)
+
 # =============================================
 # DELETION & EDIT DETECTION
 # =============================================
@@ -1075,6 +1157,46 @@ async def startup():
     await ptb_app.bot.set_webhook(webhook_url)
 
     await ptb_app.start()
+
+    # Initialize Telethon
+    if API_ID and API_HASH and TELETHON_SESSION and NEXUS_BOT and CONNECTOR_GROUP:
+        try:
+            tg = TelegramClient(
+                StringSession(TELETHON_SESSION),
+                API_ID,
+                API_HASH
+            )
+            await tg.start()
+            log.info("✅ Telethon client started")
+
+            # Resolve Nexus bot entity early (CRITICAL)
+            nexus_entity = await get_nexus_bot_entity()
+            if not nexus_entity:
+                log.error("❌ Failed to resolve Nexus bot entity")
+                log.error("Bot will work in archive-only mode without Nexus fallback")
+                tg = None
+            else:
+                log.info(f"✅ Nexus bot entity resolved: ID={nexus_entity.id}, Username=@{nexus_entity.username}")
+                
+                # Start worker tasks only if entity resolution succeeded
+                asyncio.create_task(nexus_worker(ptb_app))
+                asyncio.create_task(cleanup_old_nexus_state())
+                log.info("✅ Nexus worker and cleanup tasks started")
+
+        except Exception as e:
+            log.error(f"❌ Telethon initialization failed: {e}", exc_info=True)
+            log.info("Bot will work in archive-only mode without Nexus fallback")
+            tg = None
+    else:
+        log.info("⚠️ Nexus fallback not configured (missing required environment variables)")
+        missing = []
+        if not API_ID: missing.append("API_ID")
+        if not API_HASH: missing.append("API_HASH")
+        if not TELETHON_SESSION: missing.append("TELETHON_SESSION")
+        if not NEXUS_BOT: missing.append("NEXUS_BOT")
+        if not CONNECTOR_GROUP: missing.append("CONNECTOR_GROUP")
+        log.info(f"Missing variables: {', '.join(missing)}")
+        tg = None
 
     log.info("🚀 Enhanced webhook bot started on Render")
     log.info(f"📊 Loaded {len(DOI_INDEX)} DOIs from index")
