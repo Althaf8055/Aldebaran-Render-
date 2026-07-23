@@ -314,7 +314,7 @@ async def nexus_worker(bot_app):
                 
                 start_time = time.time()
                 pdf_found = False
-                timeout = 60  # give Nexus time to populate its placeholder reply
+                timeout = 150  # Nexus was still actively working at the old 60s cutoff
                 last_debug_log = 0
 
                 # Wait for response from Nexus bot
