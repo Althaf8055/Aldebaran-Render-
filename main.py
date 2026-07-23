@@ -321,7 +321,7 @@ async def nexus_worker(bot_app):
 
                         # Keep waiting on edits until buttons appear (or an error message shows up)
                         while not msg.buttons and "Oops! Something goes wrong" not in (msg.text or ""):
-                            msg = await conv.get_edit()
+                            msg = await conv.get_edit(msg)  # watch THIS message, not our own last-sent one
                             log.info(f"🐛 DEBUG: edit id={msg.id} buttons={bool(msg.buttons)} "
                                       f"text='{(msg.text or '')[:60]}'")
 
