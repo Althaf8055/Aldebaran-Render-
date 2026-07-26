@@ -344,17 +344,24 @@ async def nexus_worker(bot_app):
                                 pdf_arrived = asyncio.Event()
                                 pdf_holder = {}
                                 clicked_msg_id = msg.id
+                                t_click_sent = None  # set right before the click call returns
 
                                 async def _on_pdf_message(event, _after_id=clicked_msg_id):
                                     if event.document and event.id > _after_id:
                                         pdf_holder['msg'] = event.message
+                                        pdf_holder['detected_at'] = time.time()
                                         pdf_arrived.set()
 
                                 pdf_handler_key = events.NewMessage(chats=nexus_entity)
                                 tg.add_event_handler(_on_pdf_message, pdf_handler_key)
 
                                 try:
-                                    if await click_button_by_keyword(msg, "PDF"):
+                                    t_click_start = time.time()
+                                    click_ok = await click_button_by_keyword(msg, "PDF")
+                                    t_click_sent = time.time()
+                                    log.info(f"⏱️ TIMING: button click call took {t_click_sent - t_click_start:.2f}s")
+
+                                    if click_ok:
                                         log.info(f"✅ Clicked PDF button, waiting 3 seconds...")
                                         
                                         # 3-second delay after clicking button
@@ -366,29 +373,42 @@ async def nexus_worker(bot_app):
                                         # in the background during asyncio.sleep, but we double check
                                         # message history too, in case anything was missed).
                                         if not pdf_arrived.is_set():
+                                            t_catchup_start = time.time()
                                             async for existing_msg in tg.iter_messages(nexus_entity, limit=10):
                                                 if existing_msg.document and existing_msg.id > clicked_msg_id:
                                                     pdf_holder['msg'] = existing_msg
+                                                    pdf_holder['detected_at'] = time.time()
                                                     pdf_arrived.set()
                                                     break
+                                            log.info(f"⏱️ TIMING: catch-up iter_messages took {time.time() - t_catchup_start:.2f}s")
                                         
                                         try:
+                                            t_wait_start = time.time()
                                             await asyncio.wait_for(pdf_arrived.wait(), timeout=120)
                                             pdf_msg = pdf_holder['msg']
+                                            detected_at = pdf_holder.get('detected_at', time.time())
                                             log.info(f"✅ PDF received for DOI {doi}")
+                                            log.info(
+                                                f"⏱️ TIMING: {detected_at - t_click_sent:.2f}s from click to PDF "
+                                                f"detection (includes Nexus bot's own processing time + the "
+                                                f"3s fixed sleep above)"
+                                            )
                                             
                                             # Mark this DOI as "pdf_ready" so connector knows which PDF to expect
                                             nexus_doi_state[doi_normalized]['pdf_ready'] = True
                                             nexus_doi_state[doi_normalized]['pdf_ready_time'] = time.time()
                                             
                                             # Forward to connector group
+                                            t_forward_start = time.time()
                                             file_id_msg = await tg.forward_messages(
                                                 CONNECTOR_GROUP,
                                                 pdf_msg.id,
                                                 nexus_entity
                                             )
+                                            t_forward_done = time.time()
                                             
                                             log.info(f"✅ PDF forwarded to connector group with file_id (zero bandwidth)")
+                                            log.info(f"⏱️ TIMING: forward_messages() call took {t_forward_done - t_forward_start:.2f}s")
                                             log.info(f"⏳ Connector will process and send to original group...")
                                             
                                             # DON'T wait here - connector handler will work independently
@@ -593,6 +613,7 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle PDF documents in connector group and forward to source groups"""
+    t_handler_entered = time.time()
     msg = update.message
     if not msg or not msg.document or msg.chat.id != CONNECTOR_GROUP:
         return
@@ -619,6 +640,8 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         doi = doi_normalized
         log.info(f"✅ Matched forwarded PDF to Nexus DOI: {doi}")
         log.info(f"📊 PDF ready time: {state.get('pdf_ready_time', 0)}, current time: {current_time}")
+        log.info(f"⏱️ TIMING: {t_handler_entered - state.get('pdf_ready_time', t_handler_entered):.2f}s between "
+                 f"forward_messages() completing and this webhook update arriving")
     else:
         log.info(f"⚠️ No ready Nexus DOI found for this PDF")
         log.info(f"📊 Available DOIs in state: {list(nexus_doi_state.keys())}")
@@ -633,10 +656,12 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         # Verify message still exists using Telethon
         log.info(f"🔍 Verifying message {src_msg_id} still exists in chat {src_chat}")
+        t_verify_start = time.time()
         
         try:
             # Use Telethon to verify the message exists
             msg_check = await tg.get_messages(src_chat, ids=src_msg_id)
+            log.info(f"⏱️ TIMING: get_messages() verify call took {time.time() - t_verify_start:.2f}s")
             if not msg_check:
                 log.info(f"⚠️ Message {src_msg_id} no longer exists")
                 nexus_doi_state.pop(doi_normalized, None)
@@ -667,6 +692,7 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         # Send PDF to source group as reply using file_id (ZERO BANDWIDTH!)
         log.info(f"📤 Sending PDF to chat {src_chat} as reply to message {src_msg_id} using file_id")
+        t_send_start = time.time()
         
         sent_msg = await context.bot.send_document(
             chat_id=src_chat,
@@ -677,6 +703,8 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         log.info(f"✅ PDF successfully sent to source group {src_chat} using file_id (ZERO BANDWIDTH)")
         log.info(f"✅ Sent message_id: {sent_msg.message_id}")
+        log.info(f"⏱️ TIMING: send_document() call took {time.time() - t_send_start:.2f}s")
+        log.info(f"⏱️ TIMING: {time.time() - t_handler_entered:.2f}s total inside connector_handler")
         
         # Update reaction to thumbs up (success)
         reaction_result = await set_reaction(context.bot, src_chat, src_msg_id, "👍")
@@ -728,6 +756,7 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.error(f"❌ Could not set error reaction: {reaction_error}")
         
         nexus_doi_state.pop(doi_normalized, None)
+
 
 async def cleanup_old_nexus_state():
     """Periodically clean up old DOI states (older than 5 minutes)"""
