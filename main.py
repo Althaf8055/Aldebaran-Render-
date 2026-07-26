@@ -339,58 +339,71 @@ async def nexus_worker(bot_app):
                             if has_pdf_button:
                                 log.info(f"📄 PDF button found for DOI {doi}, clicking...")
                                 
-                                if await click_button_by_keyword(msg, "PDF"):
-                                    log.info(f"✅ Clicked PDF button, waiting 3 seconds...")
-                                    
-                                    # 3-second delay after clicking button
-                                    await asyncio.sleep(3)
-                                    log.info(f"✅ 3-second delay completed after button click")
-                                    
-                                    # Wait for PDF to arrive after clicking (event-driven — no polling lag)
-                                    pdf_arrived = asyncio.Event()
-                                    pdf_holder = {}
-                                    clicked_msg_id = msg.id
+                                # Register the PDF listener BEFORE clicking, so we can't miss
+                                # a PDF that arrives faster than our own click/sleep code runs.
+                                pdf_arrived = asyncio.Event()
+                                pdf_holder = {}
+                                clicked_msg_id = msg.id
 
-                                    async def _on_pdf_message(event, _after_id=clicked_msg_id):
-                                        if event.document and event.id > _after_id:
-                                            pdf_holder['msg'] = event.message
-                                            pdf_arrived.set()
+                                async def _on_pdf_message(event, _after_id=clicked_msg_id):
+                                    if event.document and event.id > _after_id:
+                                        pdf_holder['msg'] = event.message
+                                        pdf_arrived.set()
 
-                                    pdf_handler_key = events.NewMessage(chats=nexus_entity)
-                                    tg.add_event_handler(_on_pdf_message, pdf_handler_key)
+                                pdf_handler_key = events.NewMessage(chats=nexus_entity)
+                                tg.add_event_handler(_on_pdf_message, pdf_handler_key)
 
-                                    try:
-                                        await asyncio.wait_for(pdf_arrived.wait(), timeout=120)
-                                        pdf_msg = pdf_holder['msg']
-                                        log.info(f"✅ PDF received for DOI {doi}")
+                                try:
+                                    if await click_button_by_keyword(msg, "PDF"):
+                                        log.info(f"✅ Clicked PDF button, waiting 3 seconds...")
                                         
-                                        # Mark this DOI as "pdf_ready" so connector knows which PDF to expect
-                                        nexus_doi_state[doi_normalized]['pdf_ready'] = True
-                                        nexus_doi_state[doi_normalized]['pdf_ready_time'] = time.time()
+                                        # 3-second delay after clicking button
+                                        await asyncio.sleep(3)
+                                        log.info(f"✅ 3-second delay completed after button click")
                                         
-                                        # Forward to connector group
-                                        file_id_msg = await tg.forward_messages(
-                                            CONNECTOR_GROUP,
-                                            pdf_msg.id,
-                                            nexus_entity
-                                        )
+                                        # Catch-up check: in case the PDF already arrived during
+                                        # the click/sleep above (event loop still processes updates
+                                        # in the background during asyncio.sleep, but we double check
+                                        # message history too, in case anything was missed).
+                                        if not pdf_arrived.is_set():
+                                            async for existing_msg in tg.iter_messages(nexus_entity, limit=10):
+                                                if existing_msg.document and existing_msg.id > clicked_msg_id:
+                                                    pdf_holder['msg'] = existing_msg
+                                                    pdf_arrived.set()
+                                                    break
                                         
-                                        log.info(f"✅ PDF forwarded to connector group with file_id (zero bandwidth)")
-                                        log.info(f"⏳ Connector will process and send to original group...")
+                                        try:
+                                            await asyncio.wait_for(pdf_arrived.wait(), timeout=120)
+                                            pdf_msg = pdf_holder['msg']
+                                            log.info(f"✅ PDF received for DOI {doi}")
+                                            
+                                            # Mark this DOI as "pdf_ready" so connector knows which PDF to expect
+                                            nexus_doi_state[doi_normalized]['pdf_ready'] = True
+                                            nexus_doi_state[doi_normalized]['pdf_ready_time'] = time.time()
+                                            
+                                            # Forward to connector group
+                                            file_id_msg = await tg.forward_messages(
+                                                CONNECTOR_GROUP,
+                                                pdf_msg.id,
+                                                nexus_entity
+                                            )
+                                            
+                                            log.info(f"✅ PDF forwarded to connector group with file_id (zero bandwidth)")
+                                            log.info(f"⏳ Connector will process and send to original group...")
+                                            
+                                            # DON'T wait here - connector handler will work independently
+                                            pdf_found = True
+                                        except asyncio.TimeoutError:
+                                            pdf_found = False
                                         
-                                        # DON'T wait here - connector handler will work independently
-                                        pdf_found = True
-                                    except asyncio.TimeoutError:
-                                        pdf_found = False
-                                    finally:
-                                        tg.remove_event_handler(_on_pdf_message, pdf_handler_key)
-                                    
-                                    if not pdf_found:
-                                        log.warning(f"⏱️ Timeout waiting for PDF after button click for DOI {doi}")
+                                        if not pdf_found:
+                                            log.warning(f"⏱️ Timeout waiting for PDF after button click for DOI {doi}")
+                                            await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
+                                    else:
+                                        log.error(f"❌ Failed to click PDF button for DOI {doi}")
                                         await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
-                                else:
-                                    log.error(f"❌ Failed to click PDF button for DOI {doi}")
-                                    await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
+                                finally:
+                                    tg.remove_event_handler(_on_pdf_message, pdf_handler_key)
                                 
                                 break
                     
