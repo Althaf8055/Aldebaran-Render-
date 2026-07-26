@@ -203,35 +203,23 @@ async def get_nexus_bot_entity():
 
 async def click_button_by_keyword(message, keyword):
     """
-    Click a button that contains the keyword using Telethon's explicit button.click() method.
+    Click a button that contains the keyword in its text.
+    Returns True if button was found and clicked, False otherwise.
     """
     if not message.buttons:
-        log.info("🐛 DEBUG: Message has no buttons attribute or it's empty.")
         return False
     
-    keyword_lower = keyword.lower()
-    log.info(f"🐛 DEBUG: Scanning buttons for keyword '{keyword_lower}'...")
-    
-    for r, row in enumerate(message.buttons):
-        for c, button in enumerate(row):
-            btn_text = button.text or ""
-            log.info(f"🐛 DEBUG: Checking button [{r},{c}] text: '{btn_text}'")
-            
-            if keyword_lower in btn_text.lower():
+    for row in message.buttons:
+        for button in row:
+            if keyword.upper() in button.text.upper():
                 try:
-                    log.info(f"🐛 DEBUG: Match found! Clicking button [{r},{c}]: '{btn_text}'")
-                    
-                    # Call .click() directly on the button object. 
-                    # If this fails to trigger the bot, use await button.click()
                     await button.click()
-                    
-                    log.info(f"✅ Successfully clicked button: '{btn_text}'")
+                    log.info(f"Clicked button: {button.text}")
                     return True
                 except Exception as e:
-                    log.error(f"❌ Exception while clicking button [{r},{c}]: {e}")
+                    log.error(f"Error clicking button '{button.text}': {e}")
                     return False
-                    
-    log.info("🐛 DEBUG: Keyword not found in any button text.")
+    
     return False
 
 async def verify_message_still_valid(bot, src_chat, src_msg_id, original_doi):
@@ -332,65 +320,91 @@ async def nexus_worker(bot_app):
                 await asyncio.sleep(3)
                 log.info(f"✅ 3-second delay completed after sending DOI")
                 
-                # Wait for response from Nexus bot
                 start_time = time.time()
-                timeout = 60  # Ensure timeout is generous
                 pdf_found = False
+                timeout = 10  # 10 seconds timeout
                 
+                # Wait for response from Nexus bot
                 while time.time() - start_time < timeout:
-                    # Fetch latest messages from the Nexus bot chat
-                    messages = await tg.get_messages(nexus_entity, limit=5)
+                    messages = []
+                    async for msg in tg.iter_messages(nexus_entity, limit=10, min_id=sent_msg.id):
+                        messages.append(msg)
                     
-                    for msg in messages:
-                        # Only look at messages sent after our DOI message
-                        if msg.id <= sent_msg.id:
-                            continue
-                            
+                    for msg in reversed(messages):  # Process in chronological order
                         text = msg.text or ""
                         
+                        # Case: Error message
                         if "Oops! Something goes wrong" in text:
                             log.info(f"❌ Nexus bot error for DOI {doi}, skipping")
                             await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
                             pdf_found = True
                             break
                         
+                        # Case: Button with PDF
                         if msg.buttons:
-                            log.info(f"🔎 Found message ID {msg.id} containing buttons!")
-                            
-                            # Attempt to click the PDF button
-                            if await click_button_by_keyword(msg, "pdf"):
-                                log.info(f"✅ PDF button click triggered, waiting for document...")
-                                
-                                # Wait for the PDF file to arrive in the chat
-                                pdf_wait_start = time.time()
-                                while time.time() - pdf_wait_start < 60:
-                                    async for pdf_msg in tg.iter_messages(nexus_entity, limit=5):
-                                        if pdf_msg.document and pdf_msg.id > msg.id:
-                                            log.info(f"✅ PDF document received! Msg ID: {pdf_msg.id}")
-                                            nexus_doi_state[doi_normalized]['pdf_ready'] = True
-                                            nexus_doi_state[doi_normalized]['pdf_ready_time'] = time.time()
-                                            
-                                            # Forward to connector group
-                                            await tg.forward_messages(CONNECTOR_GROUP, pdf_msg.id, nexus_entity)
-                                            log.info(f"✅ PDF forwarded to connector group.")
-                                            
-                                            pdf_found = True
-                                            break
-                                            
-                                    if pdf_found:
+                            has_pdf_button = False
+                            for row in msg.buttons:
+                                for btn in row:
+                                    if "PDF" in btn.text.upper():
+                                        has_pdf_button = True
                                         break
-                                        
-                                    await asyncio.sleep(1)
+                                if has_pdf_button:
+                                    break
+                            
+                            if has_pdf_button:
+                                log.info(f"📄 PDF button found for DOI {doi}, clicking...")
                                 
-                                if not pdf_found:
-                                    log.warning(f"⏱️ Timeout waiting for PDF document after clicking button.")
+                                if await click_button_by_keyword(msg, "PDF"):
+                                    log.info(f"✅ Clicked PDF button, waiting 3 seconds...")
+                                    
+                                    # 3-second delay after clicking button
+                                    await asyncio.sleep(3)
+                                    log.info(f"✅ 3-second delay completed after button click")
+                                    
+                                    # Wait for PDF to arrive after clicking
+                                    pdf_wait_start = time.time()
+                                    pdf_timeout = 120
+                                    
+                                    while time.time() - pdf_wait_start < pdf_timeout:
+                                        async for pdf_msg in tg.iter_messages(nexus_entity, limit=10):
+                                            if pdf_msg.document and pdf_msg.id > msg.id:
+                                                log.info(f"✅ PDF received for DOI {doi}")
+                                                
+                                                # Mark this DOI as "pdf_ready" so connector knows which PDF to expect
+                                                nexus_doi_state[doi_normalized]['pdf_ready'] = True
+                                                nexus_doi_state[doi_normalized]['pdf_ready_time'] = time.time()
+                                                
+                                                # Forward to connector group
+                                                file_id_msg = await tg.forward_messages(
+                                                    CONNECTOR_GROUP,
+                                                    pdf_msg.id,
+                                                    nexus_entity
+                                                )
+                                                
+                                                log.info(f"✅ PDF forwarded to connector group with file_id (zero bandwidth)")
+                                                log.info(f"⏳ Connector will process and send to original group...")
+                                                
+                                                # DON'T wait here - connector handler will work independently
+                                                pdf_found = True
+                                                break
+                                        
+                                        if pdf_found:
+                                            break
+                                        
+                                        await asyncio.sleep(0.5)
+                                    
+                                    if not pdf_found:
+                                        log.warning(f"⏱️ Timeout waiting for PDF after button click for DOI {doi}")
+                                        await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
+                                else:
+                                    log.error(f"❌ Failed to click PDF button for DOI {doi}")
                                     await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
                                 
                                 break
                     
                     if pdf_found:
                         break
-                        
+                    
                     await asyncio.sleep(1)
                 
                 if not pdf_found:
