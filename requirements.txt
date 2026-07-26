@@ -3,4 +3,4 @@ fastapi
 uvicorn
 pandas
 openpyxl
-telethon==1.42.0
+telethon==1.44.0
