@@ -283,10 +283,10 @@ async def nexus_worker(bot_app):
                 else:
                     log.info(f"⚠️ Could not set reaction (group may not support reactions), continuing anyway")
                 
-                # Wait 10 seconds before processing
-                log.info(f"⏱️ Waiting 10 seconds before processing DOI: {doi}")
-                await asyncio.sleep(10)
-                log.info(f"✅ 10 seconds elapsed, proceeding with Nexus for DOI: {doi}")
+                # Brief delay before processing (previously 10s — cut down since it was arbitrary padding)
+                log.info(f"⏱️ Waiting 2 seconds before processing DOI: {doi}")
+                await asyncio.sleep(2)
+                log.info(f"✅ 2 seconds elapsed, proceeding with Nexus for DOI: {doi}")
                 
                 # Get Nexus bot entity
                 nexus_entity = await get_nexus_bot_entity()
@@ -301,9 +301,9 @@ async def nexus_worker(bot_app):
                 sent_msg = await tg.send_message(nexus_entity, doi)
                 log.info(f"✅ DOI sent to Nexus bot: {doi}, waiting for response...")
                 
-                # 3-second delay after sending DOI
-                await asyncio.sleep(3)
-                log.info(f"✅ 3-second delay completed after sending DOI")
+                # Brief delay after sending DOI (previously 3s — cut down since it was arbitrary padding)
+                await asyncio.sleep(1)
+                log.info(f"✅ 1-second delay completed after sending DOI")
                 
                 start_time = time.time()
                 pdf_found = False
@@ -362,15 +362,15 @@ async def nexus_worker(bot_app):
                                     log.info(f"⏱️ TIMING: button click call took {t_click_sent - t_click_start:.2f}s")
 
                                     if click_ok:
-                                        log.info(f"✅ Clicked PDF button, waiting 3 seconds...")
+                                        log.info(f"✅ Clicked PDF button, listening for PDF...")
                                         
-                                        # 3-second delay after clicking button
-                                        await asyncio.sleep(3)
-                                        log.info(f"✅ 3-second delay completed after button click")
+                                        # No fixed delay needed here anymore — the event listener
+                                        # registered before the click is already catching the PDF
+                                        # the instant it arrives, so sleeping here would just be dead time.
                                         
                                         # Catch-up check: in case the PDF already arrived during
-                                        # the click/sleep above (event loop still processes updates
-                                        # in the background during asyncio.sleep, but we double check
+                                        # the click above (event loop still processes updates
+                                        # in the background, but we double check
                                         # message history too, in case anything was missed).
                                         if not pdf_arrived.is_set():
                                             t_catchup_start = time.time()
