@@ -918,6 +918,7 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
                     chat_id=SOURCE_GROUP_ID,
                     from_chat_id=ARCHIVE_GROUP_ID,
                     message_id=archive_message_id,
+                    caption="",
                     reply_to_message_id=original_message_id,
                 )
                 track_forwarded_message(original_message_id, SOURCE_GROUP_ID, sent_msg.message_id)
