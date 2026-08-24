@@ -553,7 +553,6 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         sent_msg = await context.bot.send_document(
             chat_id=src_chat,
             document=msg.document.file_id,  # THIS IS THE KEY - file_id = zero bandwidth!
-            caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین.",
             reply_to_message_id=src_msg_id
         )
         
@@ -588,7 +587,6 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 sent_msg = await context.bot.send_document(
                     chat_id=src_chat,
                     document=msg.document.file_id,
-                    caption=f"DOI: {doi}\n\nاگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
                 )
                 log.info(f"✅ PDF sent without reply - message_id: {sent_msg.message_id}")
             except Exception as retry_error:
@@ -697,7 +695,6 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         sent_msg = await context.bot.send_document(
             chat_id=src_chat,
             document=msg.document.file_id,  # THIS IS THE KEY - file_id = zero bandwidth!
-            caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین.",
             reply_to_message_id=src_msg_id
         )
         
@@ -734,7 +731,6 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 sent_msg = await context.bot.send_document(
                     chat_id=src_chat,
                     document=msg.document.file_id,
-                    caption=f"DOI: {doi}\n\nاگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
                 )
                 log.info(f"✅ PDF sent without reply - message_id: {sent_msg.message_id}")
             except Exception as retry_error:
@@ -923,7 +919,6 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
                     from_chat_id=ARCHIVE_GROUP_ID,
                     message_id=archive_message_id,
                     reply_to_message_id=original_message_id,
-                    caption="اگر فایلی که دانلود شده براتون مشکل داره به ادمین ها اطلاع بدین."
                 )
                 track_forwarded_message(original_message_id, SOURCE_GROUP_ID, sent_msg.message_id)
                 log.info(f"✅ Sent PDF from archive for DOI: {doi}")
