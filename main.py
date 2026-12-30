@@ -266,7 +266,7 @@ async def nexus_worker(bot_app):
                 nexus_entity = await get_nexus_bot_entity()
                 if not nexus_entity:
                     log.error("Nexus bot entity not available")
-                    await set_reaction(bot_app.bot, src_chat, src_msg_id, "👎")
+                    await set_reaction(bot_app.bot, src_chat, src_msg_id)  # no PDF: clear the reaction
                     nexus_doi_state.pop(doi_normalized, None)
                     continue
                 
@@ -296,7 +296,7 @@ async def nexus_worker(bot_app):
                         # Case: Error message
                         if "Oops! Something goes wrong" in text:
                             log.info(f"❌ Nexus bot error for DOI {doi}, skipping")
-                            await set_reaction(bot_app.bot, src_chat, src_msg_id, "👎")
+                            await set_reaction(bot_app.bot, src_chat, src_msg_id)  # no PDF: clear the reaction
                             nexus_doi_state.pop(doi_normalized, None)
                             nexus_failed = True
                             pdf_found = True  # stop waiting
@@ -394,10 +394,10 @@ async def nexus_worker(bot_app):
                                         
                                         if not pdf_found:
                                             log.warning(f"⏱️ Timeout waiting for PDF after button click for DOI {doi}")
-                                            await set_reaction(bot_app.bot, src_chat, src_msg_id, "👎")
+                                            await set_reaction(bot_app.bot, src_chat, src_msg_id)  # no PDF: clear the reaction
                                     else:
                                         log.error(f"❌ Failed to click PDF button for DOI {doi}")
-                                        await set_reaction(bot_app.bot, src_chat, src_msg_id, "👎")
+                                        await set_reaction(bot_app.bot, src_chat, src_msg_id)  # no PDF: clear the reaction
                                 finally:
                                     tg.remove_event_handler(_on_pdf_message, pdf_handler_key)
                                 
@@ -410,7 +410,7 @@ async def nexus_worker(bot_app):
                 
                 if not pdf_found:
                     log.info(f"⏱️ Timeout waiting for PDF from Nexus for DOI {doi}")
-                    await set_reaction(bot_app.bot, src_chat, src_msg_id, "👎")
+                    await set_reaction(bot_app.bot, src_chat, src_msg_id)  # no PDF: clear the reaction
                     nexus_doi_state.pop(doi_normalized, None)
                 elif not nexus_failed:
                     # PDF forwarded successfully - connector will handle delivery
@@ -423,7 +423,7 @@ async def nexus_worker(bot_app):
             
             except Exception as e:
                 log.error(f"❌ Error processing DOI {doi} via Nexus: {e}", exc_info=True)
-                await set_reaction(bot_app.bot, src_chat, src_msg_id, "👎")
+                await set_reaction(bot_app.bot, src_chat, src_msg_id)  # no PDF: clear the reaction
                 nexus_doi_state.pop(doi_normalized, None)
             
             finally:
