@@ -251,9 +251,9 @@ async def nexus_worker(bot_app):
             
             try:
                 # Try to set initial reaction (but don't abort if it fails)
-                reaction_set = await set_reaction(bot_app.bot, src_chat, src_msg_id, "🔍")
+                reaction_set = await set_reaction(bot_app.bot, src_chat, src_msg_id, "👀")
                 if reaction_set:
-                    log.info(f"✅ Set 🔍 reaction for Nexus DOI request: {doi}")
+                    log.info(f"✅ Set 👀 reaction for Nexus DOI request: {doi}")
                 else:
                     log.info(f"⚠️ Could not set reaction (group may not support reactions), continuing anyway")
                 
@@ -266,7 +266,7 @@ async def nexus_worker(bot_app):
                 nexus_entity = await get_nexus_bot_entity()
                 if not nexus_entity:
                     log.error("Nexus bot entity not available")
-                    await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
+                    await set_reaction(bot_app.bot, src_chat, src_msg_id, "👎")
                     nexus_doi_state.pop(doi_normalized, None)
                     continue
                 
@@ -282,7 +282,7 @@ async def nexus_worker(bot_app):
                 start_time = time.time()
                 pdf_found = False
                 nexus_failed = False
-                timeout = 10  # 10 seconds timeout
+                timeout = 30  # seconds to wait for Nexus to reply
                 
                 # Wait for response from Nexus bot
                 while time.time() - start_time < timeout:
@@ -296,7 +296,7 @@ async def nexus_worker(bot_app):
                         # Case: Error message
                         if "Oops! Something goes wrong" in text:
                             log.info(f"❌ Nexus bot error for DOI {doi}, skipping")
-                            await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
+                            await set_reaction(bot_app.bot, src_chat, src_msg_id, "👎")
                             nexus_doi_state.pop(doi_normalized, None)
                             nexus_failed = True
                             pdf_found = True  # stop waiting
@@ -394,10 +394,10 @@ async def nexus_worker(bot_app):
                                         
                                         if not pdf_found:
                                             log.warning(f"⏱️ Timeout waiting for PDF after button click for DOI {doi}")
-                                            await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
+                                            await set_reaction(bot_app.bot, src_chat, src_msg_id, "👎")
                                     else:
                                         log.error(f"❌ Failed to click PDF button for DOI {doi}")
-                                        await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
+                                        await set_reaction(bot_app.bot, src_chat, src_msg_id, "👎")
                                 finally:
                                     tg.remove_event_handler(_on_pdf_message, pdf_handler_key)
                                 
@@ -410,7 +410,7 @@ async def nexus_worker(bot_app):
                 
                 if not pdf_found:
                     log.info(f"⏱️ Timeout waiting for PDF from Nexus for DOI {doi}")
-                    await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
+                    await set_reaction(bot_app.bot, src_chat, src_msg_id, "👎")
                     nexus_doi_state.pop(doi_normalized, None)
                 elif not nexus_failed:
                     # PDF forwarded successfully - connector will handle delivery
@@ -423,7 +423,7 @@ async def nexus_worker(bot_app):
             
             except Exception as e:
                 log.error(f"❌ Error processing DOI {doi} via Nexus: {e}", exc_info=True)
-                await set_reaction(bot_app.bot, src_chat, src_msg_id, "❌")
+                await set_reaction(bot_app.bot, src_chat, src_msg_id, "👎")
                 nexus_doi_state.pop(doi_normalized, None)
             
             finally:
@@ -524,9 +524,9 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.info(f"✅ Message {src_msg_id} verified successfully - DOI remains: {current_doi}")
             
         except Exception as verify_error:
-            log.error(f"❌ Error verifying message: {verify_error}")
-            nexus_doi_state.pop(doi_normalized, None)
-            return
+            # Couldn't check (not the same as deleted): carry on. send_document
+            # below fails by itself if the request message is gone.
+            log.warning(f"⚠️ Could not verify message, sending anyway: {verify_error}")
         
         # Send PDF to source group as reply using file_id (ZERO BANDWIDTH!)
         log.info(f"📤 Sending PDF to chat {src_chat} as reply to message {src_msg_id} using file_id")
@@ -563,18 +563,8 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.error(f"❌ BadRequest error forwarding PDF: {e}")
         log.error(f"❌ Error details - src_chat: {src_chat}, src_msg_id: {src_msg_id}, file_id: {msg.document.file_id}")
         
-        if "reply message not found" in error_msg or "message to reply not found" in error_msg:
-            log.info(f"⚠️ Original message {src_msg_id} was deleted before PDF could be sent")
-            # Try sending without reply
-            try:
-                log.info(f"🔄 Attempting to send without reply...")
-                sent_msg = await context.bot.send_document(
-                    chat_id=src_chat,
-                    document=msg.document.file_id,
-                )
-                log.info(f"✅ PDF sent without reply - message_id: {sent_msg.message_id}")
-            except Exception as retry_error:
-                log.error(f"❌ Failed to send even without reply: {retry_error}")
+        if any(t in error_msg for t in ("message to be replied not found", "reply message not found", "message to reply not found")):
+            log.info(f"⚠️ Original message {src_msg_id} was deleted - not sending PDF")
         else:
             log.error(f"❌ Other BadRequest error: {error_msg}")
         
@@ -587,7 +577,7 @@ async def connector_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         # Try to set error reaction
         try:
-            await set_reaction(context.bot, src_chat, src_msg_id, "❌")
+            await set_reaction(context.bot, src_chat, src_msg_id, "👎")
         except Exception as reaction_error:
             log.error(f"❌ Could not set error reaction: {reaction_error}")
         
@@ -764,7 +754,7 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 track_forwarded_message(original_message_id, SOURCE_GROUP_ID, sent_msg.message_id)
                 log.info(f"✅ Sent PDF from archive for DOI: {doi}")
             except BadRequest as e:
-                if "reply message not found" in str(e).lower():
+                if any(t in str(e).lower() for t in ("message to be replied not found", "reply message not found")):
                     log.info(f"⚠️ Original message was deleted before PDF could be sent")
                 else:
                     log.error(f"❌ Error sending PDF for {doi}: {e}")
@@ -785,14 +775,6 @@ async def handle_doi_request(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 "type": "doi_request_nexus",
                 "archive_message_id": None
             })
-            
-            # CRITICAL: Wait for any previous Nexus processing to complete
-            log.info(f"⏳ Waiting for previous Nexus processing to complete before queuing DOI: {doi}")
-            await nexus_processing_complete.wait()
-            log.info(f"✅ Previous processing complete, now queuing DOI: {doi}")
-            
-            # Clear the event BEFORE queuing (so next request will wait)
-            nexus_processing_complete.clear()
             
             # Queue for Nexus processing
             await nexus_queue.put({
@@ -962,6 +944,13 @@ async def startup():
             )
             await tg.start()
             log.info("✅ Telethon client started")
+
+            try:
+                await tg.get_dialogs()
+                await tg.get_input_entity(SOURCE_GROUP_ID)
+                log.info("✅ Source group resolved for Telethon")
+            except Exception as e:
+                log.warning(f"⚠️ Telethon account can't see the source group: {e}")
 
             # Resolve Nexus bot entity
             nexus_entity = await get_nexus_bot_entity()
